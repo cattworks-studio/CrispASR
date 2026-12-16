@@ -211,6 +211,12 @@ def main():
                     help="write fused attn.qkv / ff*.gate_up tensors (one matmul each; the runtime reads both "
                          "layouts). Off by default: measured ~5%% slower on CPU (1 thread, Nano F16), GPU untested")
     ap.add_argument("--name", default=None, help="general.name (default: derived from the model size)")
+    # KIITA_CONTEXT_PROMPT_PATCH_V1
+    ap.add_argument("--lora-adapter", default=None, help="Optional Kiita LoRA adapter dir (adapter.safetensors + adapter_config.json) to merge in f32.")
+    ap.add_argument("--no-word-boundary", action="store_true", help="Omit 10 ms word-boundary head (wb.*, saves ~6 MB).")
+    ap.add_argument("--no-ctc", action="store_true", help="Omit Layer-8 CTC head (ctc.*, saves ~23-46 MB).")
+    # KIITA_REC_CTC_PATCH_V3
+    ap.add_argument("--rec-ctc-head", default=None, help="Optional RecognitionCtcHead dir (head.safetensors + head_config.json) for Layer-12/24 10k-term spotting.")
     args = ap.parse_args()
 
     def read_json(name):
@@ -228,6 +234,49 @@ def main():
 
     header, st_meta, mm, data_offset, sf_file = open_safetensors(os.path.join(args.model_dir, "model.safetensors"))
     used = set()
+    lora_deltas = {}
+    lora_applied = set()
+    if args.lora_adapter:
+        ad = args.lora_adapter
+        with open(os.path.join(ad, "adapter_config.json"), encoding="utf-8") as af:
+            acfg = json.load(af)
+        def _scale(prefix):
+            dr = int(acfg.get("decoder_rank") or acfg.get("rank") or 16)
+            da = float(acfg.get("decoder_alpha") or acfg.get("alpha") or (2.0 * dr))
+            er = int(acfg.get("encoder_rank") or dr)
+            ea = float(acfg.get("encoder_alpha") or (2.0 * er))
+            pr = int(acfg.get("projector_rank") or er)
+            pa = float(acfg.get("projector_alpha") or (2.0 * pr))
+            if prefix.startswith("decoder."):
+                return da / float(dr)
+            if prefix.startswith("encoder."):
+                return ea / float(er)
+            return pa / float(pr)
+        def _map_lora(prefix):
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.self_attn\.([qkvo]_proj)", prefix)
+            if m: return f"transf_decoder._decoder.layers.{m.group(1)}.self_attention.{m.group(2)}.weight"
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.encoder_attn\.([qkvo]_proj)", prefix)
+            if m: return f"transf_decoder._decoder.layers.{m.group(1)}.cross_attention.{m.group(2)}.weight"
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)", prefix)
+            if m: return f"transf_decoder._decoder.layers.{m.group(1)}.ffn.{m.group(2)}.weight"
+            m = re.fullmatch(r"encoder\.layers\.(\d+)\.(feed_forward[12])\.(gate_proj|up_proj|down_proj)", prefix)
+            if m: return f"encoder.layers.{m.group(1)}.{m.group(2)}.{m.group(3)}.weight"
+            m = re.fullmatch(r"encoder\.layers\.(\d+)\.self_attn\.([qkvo])_proj", prefix)
+            if m:
+                pm = {"q": "linear_q", "k": "linear_k", "v": "linear_v", "o": "linear_out"}
+                return f"encoder.layers.{m.group(1)}.self_attn.{pm[m.group(2)]}.weight"
+            if prefix in ("projector", "projector.linear"):
+                return "transf_decoder._decoder.encoder_bridge.weight"
+            sys.exit(f"ERROR: unrecognized Kiita LoRA prefix {prefix!r}")
+        ah, _, amm, aoff, afp = open_safetensors(os.path.join(ad, "adapter.safetensors"))
+        prefixes = sorted({k[:-len(".lora_a")] for k in ah if k.endswith(".lora_a")})
+        for pfx in prefixes:
+            la = load_raw(ah, amm, aoff, f"{pfx}.lora_a")
+            lb = load_raw(ah, amm, aoff, f"{pfx}.lora_b")
+            nk = _map_lora(pfx)
+            lora_deltas[nk] = (lb @ la) * _scale(pfx)
+        afp.close()
+        print(f"Loaded Kiita LoRA adapter ({len(lora_deltas)} merged linear deltas) from {ad}")
 
     # --- hyperparameters ----------------------------------------------------
     enc_d, enc_heads = ecfg["hidden_size"], ecfg["num_attention_heads"]
@@ -353,7 +402,17 @@ def main():
             if k_ not in header:
                 sys.exit(f"ERROR: missing tensor {k_}")
             used.add(k_)
-        arr = np.concatenate([load_raw(header, mm, data_offset, k_) for k_ in keys], axis=0)
+        parts = []
+        for k_ in keys:
+            a_ = load_raw(header, mm, data_offset, k_)
+            if k_ in lora_deltas:
+                dw = lora_deltas[k_]
+                if dw.shape != a_.shape:
+                    sys.exit(f"ERROR: LoRA delta shape {dw.shape} != base {a_.shape} for {k_}")
+                a_ = a_ + dw
+                lora_applied.add(k_)
+            parts.append(a_)
+        arr = np.concatenate(parts, axis=0)
         if squeeze_k1:
             if arr.shape[-1] != 1:
                 sys.exit(f"ERROR: {key} expected kernel 1, got {arr.shape}")
@@ -457,22 +516,70 @@ def main():
 
     # --- CTC head (word timestamps, 80 ms) ----------------------------------------
     L = ctc_layers[0]
-    add("ctc.weight", f"aux_ctc.heads.{L}.net.1.weight", squeeze_k1=True)
-    add("ctc.bias", f"aux_ctc.heads.{L}.net.1.bias", "f32")
+    if args.no_ctc:
+        SKIPPED.append(re.compile(r"aux_ctc\.heads\..*"))
+        print("Omitting CTC head (--no-ctc)")
+    else:
+        add("ctc.weight", f"aux_ctc.heads.{L}.net.1.weight", squeeze_k1=True)
+        add("ctc.bias", f"aux_ctc.heads.{L}.net.1.bias", "f32")
 
     # --- word boundary head (10 ms refinement); small, kept F32 -------------------
     bh = "aux_ctc.boundary_head"
-    add("wb.enc_proj.weight", f"{bh}.enc_proj.weight", "f32")
-    add("wb.enc_proj.bias", f"{bh}.enc_proj.bias", "f32")
-    add("wb.mel_proj.weight", f"{bh}.mel_proj.weight", "f32")
-    add("wb.mel_proj.bias", f"{bh}.mel_proj.bias", "f32")
-    add("wb.sub", f"{bh}.sub", "f32")
-    for j in range(n_wb_blocks):
-        for part in ("conv", "norm", "pw"):
-            for s in ("weight", "bias"):
-                add(f"wb.blk.{j}.{part}.{s}", f"{bh}.blocks.{j}.{part}.{s}", "f32", squeeze_k1=(part == "pw" and s == "weight"))
-    add("wb.out.weight", f"{bh}.out.weight", "f32", squeeze_k1=True)
-    add("wb.out.bias", f"{bh}.out.bias", "f32")
+    if args.no_word_boundary:
+        SKIPPED.append(re.compile(r"aux_ctc\.boundary_head\..*"))
+        print("Omitting 10 ms word-boundary head (--no-word-boundary)")
+    else:
+        add("wb.enc_proj.weight", f"{bh}.enc_proj.weight", "f32")
+        add("wb.enc_proj.bias", f"{bh}.enc_proj.bias", "f32")
+        add("wb.mel_proj.weight", f"{bh}.mel_proj.weight", "f32")
+        add("wb.mel_proj.bias", f"{bh}.mel_proj.bias", "f32")
+        add("wb.sub", f"{bh}.sub", "f32")
+        for j in range(n_wb_blocks):
+            for part in ("conv", "norm", "pw"):
+                for s in ("weight", "bias"):
+                    add(f"wb.blk.{j}.{part}.{s}", f"{bh}.blocks.{j}.{part}.{s}", "f32", squeeze_k1=(part == "pw" and s == "weight"))
+        add("wb.out.weight", f"{bh}.out.weight", "f32", squeeze_k1=True)
+        add("wb.out.bias", f"{bh}.out.bias", "f32")
+
+    if args.rec_ctc_head:
+        rd = args.rec_ctc_head
+        with open(os.path.join(rd, "head_config.json"), encoding="utf-8") as rf:
+            rcfg = json.load(rf)
+        rh, _, rmm, roff, rfp = open_safetensors(os.path.join(rd, "head.safetensors"))
+        rec_layer = int(rcfg["layer_idx"])
+        rec_vocab = int(rcfg["num_classes"])
+        rec_blank = int(rcfg["blank_id"])
+        rec_rms = 1 if rcfg.get("use_rms_norm", True) else 0
+        w.add_uint32(f"{KP}.rec_ctc.layer", rec_layer)
+        w.add_uint32(f"{KP}.rec_ctc.vocab_size", rec_vocab)
+        w.add_uint32(f"{KP}.rec_ctc.blank_id", rec_blank)
+        w.add_uint32(f"{KP}.rec_ctc.use_rms_norm", rec_rms)
+        if "norm.weight" in rh:
+            rn_arr = load_raw(rh, rmm, roff, "norm.weight")
+            w.add_tensor("rec_ctc.norm.weight", np.ascontiguousarray(rn_arr, dtype=np.float32))
+            print(f"  {'rec_ctc.norm.weight':44s} {str(list(rn_arr.shape)):22s} F32")
+        rw_arr = load_raw(rh, rmm, roff, "proj.weight")
+        if args.outtype == "f32":
+            w.add_tensor("rec_ctc.weight", np.ascontiguousarray(rw_arr, dtype=np.float32))
+            rdt = "F32"
+        elif args.outtype == "bf16":
+            w.add_tensor("rec_ctc.weight", np.ascontiguousarray(f32_to_bf16_bits(rw_arr)), raw_dtype=GGMLQuantizationType.BF16)
+            rdt = "BF16"
+        else:
+            w.add_tensor("rec_ctc.weight", np.ascontiguousarray(rw_arr, dtype=np.float16))
+            rdt = "F16"
+        print(f"  {'rec_ctc.weight':44s} {str(list(rw_arr.shape)):22s} {rdt}")
+        rb_arr = load_raw(rh, rmm, roff, "proj.bias")
+        w.add_tensor("rec_ctc.bias", np.ascontiguousarray(rb_arr, dtype=np.float32))
+        print(f"  {'rec_ctc.bias':44s} {str(list(rb_arr.shape)):22s} F32")
+        rfp.close()
+        print(f"Embedded RecognitionCtcHead (layer={rec_layer}, classes={rec_vocab}, blank={rec_blank}) from {rd}")
+
+    if lora_deltas:
+        unapplied = sorted(set(lora_deltas) - lora_applied)
+        if unapplied:
+            sys.exit(f"ERROR: {len(unapplied)} LoRA deltas were NOT applied: {unapplied[:8]}")
+        print(f"Verified 100% Kiita LoRA merge: {len(lora_applied)}/{len(lora_deltas)} weight matrices merged")
 
     # --- completeness check ------------------------------------------------------
     leftover = [k for k in header if k not in used and not any(r.fullmatch(k) for r in SKIPPED)]

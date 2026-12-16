@@ -10,6 +10,8 @@
 
 #include "cohere_v2.h"
 #include "cohere_v2_hotwords.h"
+#include "cohere_v2_spotter.h" // KIITA_CTC_SPOTTER_PATCH_V2
+#include "cohere_v2_verified.h" // KIITA_VERIFIED_PRECISION_PATCH_V4
 
 #include "align.h"
 
@@ -66,6 +68,9 @@ struct hparams {
     int chunk_search_s = 5; // audio.overlap_chunk_s: where the split point is searched
     // word timestamps
     int ctc_layer = 8, wb_layer = 18, wb_window = 48, wb_min_dur = 6;
+    // KIITA_REC_CTC_PATCH_V3: optional Stage-1 Layer-12/24 full-AED-vocab recognition CTC head
+    int rec_ctc_layer = -1, rec_ctc_vocab = 0, rec_ctc_blank = -1;
+    bool rec_ctc_use_rms_norm = true;
     float wb_penalty = 0.05f;
 };
 
@@ -95,6 +100,7 @@ struct model {
     ggml_tensor *pre_w[7] = {}, *pre_b[7] = {}, *pre_out_w = nullptr, *pre_out_b = nullptr;
     ggml_tensor *enc_out_norm = nullptr, *bridge_w = nullptr, *emb = nullptr, *dec_out_norm = nullptr;
     ggml_tensor *ctc_w = nullptr, *ctc_b = nullptr;
+    ggml_tensor *rec_ctc_norm = nullptr, *rec_ctc_w = nullptr, *rec_ctc_b = nullptr;
     std::vector<enc_layer> enc;
     std::vector<dec_layer> dec;
     std::vector<std::string> vocab;
@@ -188,6 +194,12 @@ struct cohere_v2_context {
     // own "^weight" to the token that completes it.
     core_context_bias::Trie hotword_trie;
     float hotword_boost = 2.0f;
+    // KIITA_CONTEXT_PROMPT_PATCH_V1
+    std::vector<int32_t> context_prompt_ids;
+    // KIITA_CTC_SPOTTER_PATCH_V2
+    const cohere_v2_spotter_impl::CompiledSpotter* spotter = nullptr;
+    std::string prev_context;
+    cohere_v2_spotter_result* last_spot_result = nullptr;
     float frequency_penalty = 0.0f; // greedy: subtracted per earlier occurrence in the chunk; 0 = off
     int chunk_s = 0;                // caller's chunk length; 0 = the model's
     struct {
@@ -328,6 +340,18 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
     f("audio.preemphasis", hp.preemph);
     f("audio.dither", hp.dither);
     u("ctc.layer", hp.ctc_layer);
+    {
+        int rl = -1;
+        u("rec_ctc.layer", rl);
+        hp.rec_ctc_layer = rl;
+        u("rec_ctc.vocab_size", hp.rec_ctc_vocab);
+        int rb = -1;
+        u("rec_ctc.blank_id", rb);
+        hp.rec_ctc_blank = rb;
+        int rn = 1;
+        u("rec_ctc.use_rms_norm", rn);
+        hp.rec_ctc_use_rms_norm = rn != 0;
+    }
     u("wb.layer", hp.wb_layer);
     u("wb.window_frames", hp.wb_window);
     u("wb.min_duration_frames", hp.wb_min_dur);
@@ -422,19 +446,32 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
     m.bridge_w = req(m, "enc.bridge.weight");
     m.emb = req(m, "dec.emb.weight");
     m.dec_out_norm = req(m, "dec.out_norm.weight");
-    m.ctc_w = req(m, "ctc.weight");
-    m.ctc_b = req(m, "ctc.bias");
-    m.wb_enc_w = req(m, "wb.enc_proj.weight");
-    m.wb_enc_b = req(m, "wb.enc_proj.bias");
-    m.wb_mel_w = req(m, "wb.mel_proj.weight");
-    m.wb_mel_b = req(m, "wb.mel_proj.bias");
-    m.wb_sub = req(m, "wb.sub");
-    m.wb_out_w = req(m, "wb.out.weight");
-    m.wb_out_b = req(m, "wb.out.bias");
-    for (size_t j = 0; j < m.wb_dilations.size(); j++) {
-        const std::string p = "wb.blk." + std::to_string(j) + ".";
-        m.wb_blocks.push_back({req(m, p + "norm.weight"), req(m, p + "norm.bias"), req(m, p + "conv.weight"),
-                               req(m, p + "conv.bias"), req(m, p + "pw.weight"), req(m, p + "pw.bias")});
+    m.ctc_w = core_gguf::try_get(m.tensors, "ctc.weight");
+    m.ctc_b = m.ctc_w ? req(m, "ctc.bias") : nullptr;
+    m.rec_ctc_w = core_gguf::try_get(m.tensors, "rec_ctc.weight");
+    if (m.rec_ctc_w) {
+        m.rec_ctc_b = req(m, "rec_ctc.bias");
+        m.rec_ctc_norm = core_gguf::try_get(m.tensors, "rec_ctc.norm.weight");
+        if (hp.rec_ctc_layer < 0)
+            hp.rec_ctc_layer = (hp.enc_layers == 48) ? 24 : (hp.enc_layers == 24 ? 12 : hp.enc_layers / 2);
+        if (hp.rec_ctc_vocab <= 0)
+            hp.rec_ctc_vocab = (int)m.rec_ctc_w->ne[1];
+        if (hp.rec_ctc_blank < 0)
+            hp.rec_ctc_blank = hp.rec_ctc_vocab - 1;
+    }
+    m.wb_enc_w = core_gguf::try_get(m.tensors, "wb.enc_proj.weight");
+    if (m.wb_enc_w) {
+        m.wb_enc_b = req(m, "wb.enc_proj.bias");
+        m.wb_mel_w = req(m, "wb.mel_proj.weight");
+        m.wb_mel_b = req(m, "wb.mel_proj.bias");
+        m.wb_sub = req(m, "wb.sub");
+        m.wb_out_w = req(m, "wb.out.weight");
+        m.wb_out_b = req(m, "wb.out.bias");
+        for (size_t j = 0; j < m.wb_dilations.size(); j++) {
+            const std::string p = "wb.blk." + std::to_string(j) + ".";
+            m.wb_blocks.push_back({req(m, p + "norm.weight"), req(m, p + "norm.bias"), req(m, p + "conv.weight"),
+                                   req(m, p + "conv.bias"), req(m, p + "pw.weight"), req(m, p + "pw.bias")});
+        }
     }
 
     m.enc.resize(hp.enc_layers);
@@ -729,7 +766,7 @@ ggml_tensor* build_boundary(ggml_context* g, const model& m, ggml_tensor* e, ggm
     return y;
 }
 
-ggml_cgraph* build_encoder(cohere_v2_context* c, ggml_context* g, int T_mel, bool dump, bool hidden, int& T_out) {
+ggml_cgraph* build_encoder(cohere_v2_context* c, ggml_context* g, int T_mel, bool dump, bool want_ctc, bool want_wb, bool want_rec_ctc, int& T_out) {
     auto& m = c->m;
     const auto& hp = m.hp;
     ggml_cgraph* gf = ggml_new_graph_custom(g, kGraphNodes, false);
@@ -842,9 +879,13 @@ ggml_cgraph* build_encoder(cohere_v2_context* c, ggml_context* g, int T_mel, boo
             mark_out(g, gf, x, "d_l0_ff2");
         // word timestamp heads, in the same graph: CTC logits (V_ctc, T) from block ctc_layer,
         // word boundary logits (T_mel, 2) from block wb_layer + the log-mel input
-        if (hidden && il == hp.ctc_layer)
+        if (want_ctc && il == hp.ctc_layer && m.ctc_w)
             mark_out(g, gf, lin(g, x, m.ctc_w, m.ctc_b), "ctc_logits");
-        if (hidden && il == hp.wb_layer)
+        if (want_rec_ctc && il == hp.rec_ctc_layer && m.rec_ctc_w) {
+            ggml_tensor* rh = m.rec_ctc_norm ? rms(g, x, m.rec_ctc_norm, 1e-6f) : x;
+            mark_out(g, gf, lin(g, rh, m.rec_ctc_w, m.rec_ctc_b), "rec_ctc_logits");
+        }
+        if (want_wb && il == hp.wb_layer && m.wb_enc_w)
             mark_out(g, gf, build_boundary(g, m, x, mel, T, T_mel), "wb_logits");
         if (dump) {
             char nm[32];
@@ -861,11 +902,13 @@ ggml_cgraph* build_encoder(cohere_v2_context* c, ggml_context* g, int T_mel, boo
 }
 
 bool run_encoder(cohere_v2_context* c, const float* mel, int T_mel, std::vector<float>& enc, int& T_enc, float** dumps,
-                 int n_dumps, std::vector<float>* ctc_logits = nullptr, std::vector<float>* wb_logits = nullptr) {
+                 int n_dumps, std::vector<float>* ctc_logits = nullptr, std::vector<float>* wb_logits = nullptr,
+                 std::vector<float>* rec_ctc_logits = nullptr) {
     const auto& hp = c->m.hp;
     const bool dump = dumps && n_dumps > 0;
     graph_ctx r = new_graph(c);
-    ggml_cgraph* gf = build_encoder(c, r.g, T_mel, dump, ctc_logits != nullptr, T_enc);
+    ggml_cgraph* gf = build_encoder(c, r.g, T_mel, dump, ctc_logits != nullptr, wb_logits != nullptr,
+                                    rec_ctc_logits != nullptr, T_enc);
     ggml_free(r.g);
     if (!compute(c, gf, "encoder"))
         return false;
@@ -879,13 +922,17 @@ bool run_encoder(cohere_v2_context* c, const float* mel, int T_mel, std::vector<
     const size_t n = (size_t)T_enc * hp.enc_d;
     enc.resize(n);
     get(gf, "enc_out", enc.data(), n);
-    if (ctc_logits) {
+    if (ctc_logits && c->m.ctc_w) {
         ctc_logits->resize((size_t)T_enc * c->m.ctc_w->ne[1]);
         get(gf, "ctc_logits", ctc_logits->data(), ctc_logits->size());
     }
-    if (wb_logits) {
+    if (wb_logits && c->m.wb_enc_w) {
         wb_logits->resize((size_t)2 * T_mel);
         get(gf, "wb_logits", wb_logits->data(), wb_logits->size());
+    }
+    if (rec_ctc_logits && c->m.rec_ctc_w) {
+        rec_ctc_logits->resize((size_t)T_enc * c->m.rec_ctc_w->ne[1]);
+        get(gf, "rec_ctc_logits", rec_ctc_logits->data(), rec_ctc_logits->size());
     }
     if (dump) {
         const char* fixed[5] = {"d_pre", "d_l0_ff1", "d_l0_attn", "d_l0_conv", "d_l0_ff2"};
@@ -973,7 +1020,7 @@ bool ensure_kv(cohere_v2_context* c) {
     c->kv_ctx = ggml_init(ip);
     if (!c->kv_ctx)
         return false;
-    const int ctx_len = std::min(hp.max_length, hp.max_ctx);
+    const int ctx_len = std::min(hp.max_ctx, std::max(hp.max_length, 1024));
     c->kv_k = ggml_new_tensor_4d(c->kv_ctx, GGML_TYPE_F16, hp.dec_hd, ctx_len, hp.dec_kv_heads, hp.dec_layers);
     c->kv_v = ggml_new_tensor_4d(c->kv_ctx, GGML_TYPE_F16, hp.dec_hd, ctx_len, hp.dec_kv_heads, hp.dec_layers);
     c->kv_buf = ggml_backend_alloc_ctx_tensors(c->kv_ctx, c->backend);
@@ -1537,7 +1584,7 @@ bool prepare_batch(cohere_v2_context* c, const std::vector<const float*>& encs, 
     bt.ctx = ggml_init(ip);
     if (!bt.ctx)
         return false;
-    const int ctx_len = std::min(hp.max_length, hp.max_ctx);
+    const int ctx_len = std::min(hp.max_ctx, std::max(hp.max_length, 1024));
     bt.kv_k = ggml_new_tensor_4d(bt.ctx, GGML_TYPE_F16, hd, ctx_len, hp.dec_kv_heads, L * B);
     bt.kv_v = ggml_new_tensor_4d(bt.ctx, GGML_TYPE_F16, hd, ctx_len, hp.dec_kv_heads, L * B);
     const ggml_type ct = c->cross_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -1794,8 +1841,18 @@ int pick_token(const cohere_v2_context* c, const core_context_bias::MatchState& 
 }
 
 bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector<int32_t>& prompt, int max_new,
-            std::vector<int32_t>& out, std::vector<float>* logprobs, std::vector<float>* all_logits) {
-    decode_scratch scratch_guard{c};
+            std::vector<int32_t>& out, std::vector<float>* logprobs, std::vector<float>* all_logits,
+            bool reuse_cross = false) {
+    struct cond_decode_scratch {
+        cohere_v2_context* c;
+        bool active;
+        ~cond_decode_scratch() {
+            if (active) {
+                free_cross(c);
+                free_batch(c);
+            }
+        }
+    } scratch_guard{c, !reuse_cross};
     const auto& hp = c->m.hp;
     if (c->params.beam_size > 1 && !all_logits && c->batch_beam && !c->flash) {
         // All beams in one graph per step: slots [0, beam_size) of the batch KV, one shared cross K/V.
@@ -1845,10 +1902,10 @@ bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector
         }
         return true;
     }
-    if (!ensure_kv(c) || !prepare_cross(c, enc, T_enc))
+    if (!ensure_kv(c) || ((!reuse_cross || !c->cross_buf || c->cross_T != T_enc) && !prepare_cross(c, enc, T_enc)))
         return false;
     const int ctx_len = (int)c->kv_k->ne[1];
-    int limit = std::min(hp.max_length, ctx_len) - (int)prompt.size();
+    int limit = std::max(0, std::min(hp.max_length, ctx_len - (int)prompt.size()));
     if (max_new > 0)
         limit = std::min(limit, max_new);
     std::vector<float> logits;
@@ -2080,7 +2137,7 @@ bool greedy_batch(cohere_v2_context* c, const std::vector<const float*>& encs, c
     if (!prepare_batch(c, encs, T_encs))
         return false;
     const int ctx_len = (int)c->bt.kv_k->ne[1];
-    int limit = std::min(hp.max_length, ctx_len) - P;
+    int limit = std::max(0, std::min(hp.max_length, ctx_len - P));
     if (max_new > 0)
         limit = std::min(limit, max_new);
     outs.assign(B, {});
@@ -2149,7 +2206,8 @@ bool greedy_batch(cohere_v2_context* c, const std::vector<const float*>& encs, c
     return true;
 }
 
-bool build_prompt(const model& m, const char* language, const char* mode, std::vector<int32_t>& out) {
+bool build_prompt(const model& m, const char* language, const char* mode, std::vector<int32_t>& out,
+                  const std::vector<int32_t>* context_ids = nullptr) {
     std::string lang_tok;
     if (!language || !*language || !strcmp(language, "auto")) {
         lang_tok = m.auto_lang_token;
@@ -2173,6 +2231,8 @@ bool build_prompt(const model& m, const char* language, const char* mode, std::v
             return false;
         }
         out.push_back(it->second);
+        if (piece == "<|startofcontext|>" && context_ids && !context_ids->empty())
+            out.insert(out.end(), context_ids->begin(), context_ids->end());
     }
     return true;
 }
@@ -2559,14 +2619,82 @@ bool retry_repetitive_decode(cohere_v2_context* c, const float* enc, int T_enc, 
     return true;
 }
 
+// Single-pass unconditioned teacher-forced AED log-probability scorer reusing warm c->cross_k/cross_vt.
+bool score_sequence_aed(cohere_v2_context* c, const std::vector<int32_t>& empty_prompt,
+                        const std::vector<int32_t>& cand_ids, float& out_sum_lp, std::vector<float>& out_tok_lps) {
+    out_sum_lp = 0.0f;
+    out_tok_lps.clear();
+    if (!c || empty_prompt.empty() || !c->cross_buf || !ensure_kv(c))
+        return false;
+    const int P = (int)empty_prompt.size();
+    const int N = (int)cand_ids.size();
+    const int T = P + N;
+    const int V = c->m.hp.vocab;
+    const int ctx_len = (int)c->kv_k->ne[1];
+    if (T > ctx_len)
+        return false;
+
+    std::vector<int32_t> full_ids;
+    full_ids.reserve((size_t)T);
+    full_ids.insert(full_ids.end(), empty_prompt.begin(), empty_prompt.end());
+    full_ids.insert(full_ids.end(), cand_ids.begin(), cand_ids.end());
+
+    graph_ctx r = new_graph(c);
+    ggml_tensor* tid = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
+    ggml_set_name(tid, "ids");
+    ggml_set_input(tid);
+    ggml_tensor* pos = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
+    ggml_set_name(pos, "pos");
+    ggml_set_input(pos);
+    ggml_tensor* mask = ggml_new_tensor_2d(r.g, c->flash ? GGML_TYPE_F16 : GGML_TYPE_F32, T, T);
+    ggml_set_name(mask, "mask");
+    ggml_set_input(mask);
+    ggml_tensor* y = decoder_forward(c, r.g, r.gf, tid, pos, mask, T, 0, 0, true);
+    ggml_set_name(y, "logits");
+    ggml_set_output(y);
+    ggml_build_forward_expand(r.gf, y);
+    ggml_free(r.g);
+    if (!compute(c, r.gf, "verify-aed"))
+        return false;
+    set_decoder_inputs(r.gf, full_ids, 0, T);
+    if (!run(c, r.gf, "verify-aed"))
+        return false;
+
+    const int n_rows = N + 1; // rows [P - 1 .. P + N - 1] predict cand_ids[0..N-1] + EOS
+    std::vector<float> rows((size_t)n_rows * (size_t)V);
+    ggml_backend_tensor_get(ggml_graph_get_tensor(r.gf, "logits"), rows.data(),
+                            (size_t)(P - 1) * (size_t)V * sizeof(float), rows.size() * sizeof(float));
+
+    out_tok_lps.resize((size_t)N);
+    double sum = 0.0;
+    for (int i = 0; i < n_rows; ++i) {
+        const int32_t target = (i < N) ? cand_ids[(size_t)i] : c->m.hp.eos;
+        const float* row = rows.data() + (size_t)i * (size_t)V;
+        float mx = row[0];
+        for (int v = 1; v < V; ++v)
+            if (row[v] > mx)
+                mx = row[v];
+        double se = 0.0;
+        for (int v = 0; v < V; ++v)
+            se += std::exp((double)(row[v] - mx));
+        const float lp = (target >= 0 && target < V) ? (row[target] - mx - (float)std::log(se)) : -50.0f;
+        sum += (double)lp;
+        if (i < N)
+            out_tok_lps[(size_t)i] = lp;
+    }
+    out_sum_lp = (float)sum;
+    return true;
+}
+
 // One decoded stretch of audio, samples [a, b).
 struct chunk_state {
     int a = 0, b = 0, T = 0, T_enc = 0;
-    std::vector<float> mel, enc, h_ctc, h_wb; // h_*: the timestamp heads' logits (CTC, word boundary)
+    std::vector<float> mel, enc, h_ctc, h_wb, h_rec_ctc; // h_*: CTC, word boundary, Stage-1 rec_ctc logits
     std::vector<int32_t> ids;
     std::vector<float> lp;
     double mel_ms = 0, enc_ms = 0, dec_ms = 0;
     bool looping = false;
+    std::string verified_text_override;
 };
 
 // For a chunk that loops with beam 5 as well (#674): the decoder loses count in a long run of a repeated word and
@@ -2876,6 +3004,10 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
 extern "C" void cohere_v2_free(struct cohere_v2_context* c) {
     if (!c)
         return;
+    if (c->last_spot_result) {
+        cohere_v2_spotter_impl::free_result(c->last_spot_result);
+        c->last_spot_result = nullptr;
+    }
     free_cross(c);
     free_batch(c);
     free_workspace(c);
@@ -2915,6 +3047,271 @@ extern "C" void cohere_v2_set_hotwords(struct cohere_v2_context* c, const char**
             list.push_back(hotwords[i]);
     c->hotword_boost = boost > 0.0f ? boost : 2.0f;
     c->hotword_trie = cohere_v2_hotwords::build(list, c->m.vocab, c->m.spm_tok2id, c->m.merge_rank);
+}
+
+extern "C" void cohere_v2_set_context_prompt(struct cohere_v2_context* c, const char* context_text,
+                                             int max_tokens) {
+    if (!c)
+        return;
+    c->context_prompt_ids.clear();
+    if (!context_text || !*context_text)
+        return;
+    const std::string text(context_text);
+    const auto t = cohere_v2_hotwords::metaspace(text);
+    auto ids = core_spm_bpe::bpe_merge(t, c->m.spm_tok2id, c->m.merge_rank);
+    const int cap = max_tokens > 0 ? max_tokens : 280;
+    if ((int)ids.size() > cap)
+        ids.resize((size_t)cap);
+    c->context_prompt_ids = std::move(ids);
+}
+
+extern "C" void cohere_v2_set_context_prompt_ids(struct cohere_v2_context* c, const int32_t* ids, int n_ids) {
+    if (!c)
+        return;
+    c->context_prompt_ids.clear();
+    if (ids && n_ids > 0)
+        c->context_prompt_ids.assign(ids, ids + n_ids);
+}
+
+struct cohere_v2_spotter {
+    cohere_v2_spotter_impl::CompiledSpotter* impl = nullptr;
+};
+
+static std::vector<int32_t> encode_ctc_labels_internal(const model& m, const std::string& text, const char* language) {
+    std::vector<int32_t> flat;
+    if (m.ctc_blank < 0 || text.empty())
+        return flat;
+    const std::string lang = (language && *language) ? language : "auto";
+    const bool no_space = no_space_language(lang, text);
+    auto words = map_to_ctc_labels(m, text, no_space);
+    for (const auto& w : words) {
+        for (int lbl : w.labels) {
+            if (lbl >= 0 && lbl != m.ctc_blank)
+                flat.push_back((int32_t)lbl);
+        }
+    }
+    return flat;
+}
+
+extern "C" void cohere_v2_free_buffer(void* ptr) {
+    free(ptr);
+}
+
+extern "C" int cohere_v2_ctc_blank_id(struct cohere_v2_context* c) {
+    return c ? c->m.ctc_blank : -1;
+}
+
+extern "C" int cohere_v2_ctc_vocab_size(struct cohere_v2_context* c) {
+    return (c && c->m.ctc_w) ? (int)c->m.ctc_w->ne[1] : 0;
+}
+
+extern "C" int cohere_v2_encode_ctc_labels(struct cohere_v2_context* c, const char* text, const char* language,
+                                           int32_t* out, int cap) {
+    if (!c || !text || !*text || c->m.ctc_blank < 0)
+        return 0;
+    auto flat = encode_ctc_labels_internal(c->m, std::string(text), language);
+    for (int i = 0; i < (int)flat.size() && out && i < cap; ++i)
+        out[i] = flat[i];
+    return (int)flat.size();
+}
+
+static std::vector<int32_t> encode_aed_ctc_labels_internal(const model& m, const std::string& text) {
+    std::vector<int32_t> out;
+    if (text.empty())
+        return out;
+    const auto t = cohere_v2_hotwords::metaspace(text);
+    auto raw = core_spm_bpe::bpe_merge(t, m.spm_tok2id, m.merge_rank);
+    const int blank_id = m.hp.rec_ctc_blank >= 0 ? m.hp.rec_ctc_blank : m.hp.vocab;
+    // Drop a standalone leading bare "▁" when BPE splits CJK/byte-fallback prefixes (matches encode_aed_ctc_labels)
+    size_t start_i = 0;
+    auto it_sp = m.tok2id.find(cohere_v2_hotwords::kSpmWord);
+    if (raw.size() > 1 && it_sp != m.tok2id.end() && raw[0] == it_sp->second)
+        start_i = 1;
+    out.reserve(raw.size() - start_i);
+    for (size_t i = start_i; i < raw.size(); ++i) {
+        if (raw[i] >= 0 && raw[i] != blank_id)
+            out.push_back(raw[i]);
+    }
+    return out;
+}
+
+extern "C" bool cohere_v2_has_rec_ctc(struct cohere_v2_context* c) {
+    return c && c->m.rec_ctc_w != nullptr;
+}
+
+extern "C" int cohere_v2_spotter_blank_id(struct cohere_v2_context* c) {
+    if (!c)
+        return -1;
+    if (c->m.rec_ctc_w)
+        return c->m.hp.rec_ctc_blank;
+    return c->m.ctc_blank;
+}
+
+extern "C" int cohere_v2_spotter_vocab_size(struct cohere_v2_context* c) {
+    if (!c)
+        return 0;
+    if (c->m.rec_ctc_w)
+        return (int)c->m.rec_ctc_w->ne[1];
+    return c->m.ctc_w ? (int)c->m.ctc_w->ne[1] : 0;
+}
+
+extern "C" int cohere_v2_encode_spotter_labels(struct cohere_v2_context* c, const char* text, const char* language,
+                                               int32_t* out, int cap) {
+    if (!c || !text || !*text)
+        return 0;
+    std::vector<int32_t> flat = c->m.rec_ctc_w ? encode_aed_ctc_labels_internal(c->m, std::string(text))
+                                               : encode_ctc_labels_internal(c->m, std::string(text), language);
+    for (int i = 0; i < (int)flat.size() && out && i < cap; ++i)
+        out[i] = flat[i];
+    return (int)flat.size();
+}
+
+extern "C" float* cohere_v2_rec_ctc_logits(struct cohere_v2_context* c, const float* hidden, int T_enc, int* out_V) {
+    if (!c || !c->m.rec_ctc_w || !hidden || T_enc <= 0)
+        return nullptr;
+    graph_ctx r = new_graph(c);
+    ggml_tensor* e = ggml_new_tensor_2d(r.g, GGML_TYPE_F32, c->m.hp.enc_d, T_enc);
+    ggml_set_name(e, "in");
+    ggml_set_input(e);
+    ggml_tensor* rh = c->m.rec_ctc_norm ? rms(r.g, e, c->m.rec_ctc_norm, 1e-6f) : e;
+    ggml_tensor* y = lin(r.g, rh, c->m.rec_ctc_w, c->m.rec_ctc_b);
+    ggml_set_name(y, "out");
+    ggml_set_output(y);
+    ggml_build_forward_expand(r.gf, y);
+    ggml_free(r.g);
+    if (!compute(c, r.gf, "rec_ctc"))
+        return nullptr;
+    ggml_backend_tensor_set(ggml_graph_get_tensor(r.gf, "in"), hidden, 0,
+                            (size_t)c->m.hp.enc_d * T_enc * sizeof(float));
+    if (!run(c, r.gf, "rec_ctc"))
+        return nullptr;
+    std::vector<float> out((size_t)T_enc * c->m.rec_ctc_w->ne[1]);
+    get(r.gf, "out", out.data(), out.size());
+    if (out_V)
+        *out_V = (int)c->m.rec_ctc_w->ne[1];
+    return dup_vec(out);
+}
+
+extern "C" struct cohere_v2_spotter_params cohere_v2_spotter_default_params(void) {
+    cohere_v2_spotter_params p{};
+    p.stage_a_top_k = 200;
+    p.stage_a_min_mean_logp = -7.5f;
+    p.stage_b_top_k = 30;
+    p.min_llr_per_label = -2.6f;
+    p.use_boundary_head = true;
+    p.boundary_weight = 0.15f;
+    p.min_term_chars_latin = 3;
+    p.min_term_chars_cjk = 2;
+    p.use_max_shifted_logits = false;
+    p.auto_prompt = true;
+    p.keep_core_always_active = true;
+    p.max_always_active_core = 60;
+    p.max_prompt_terms = 60;
+    p.max_prompt_tokens = 280;
+    p.include_aliases_in_prompt = false;
+    p.include_localized_in_prompt = true;
+    p.index_lowercase_variant = true;
+    p.index_non_orthographic_aliases = true;
+    p.max_internal_blank_frames = 0;
+    p.max_span_frames_per_label = 0.0f;
+    p.max_occurrences_per_term = 1;
+    p.wb_window_mel_frames = 12;
+    p.verified_precision = false;
+    p.verified_max_prompt_terms = 8;
+    p.verified_max_prompt_tokens = 128;
+    p.verified_time_overlap_pad_s = 0.45f;
+    return p;
+}
+
+extern "C" struct cohere_v2_spotter* cohere_v2_spotter_create(struct cohere_v2_context* c,
+                                                              const struct cohere_v2_spotter_term* terms, int n_terms,
+                                                              const char* language,
+                                                              struct cohere_v2_spotter_params params) {
+    if (!c)
+        return nullptr;
+    const bool use_rec = (c->m.rec_ctc_w != nullptr);
+    if (!use_rec && c->m.ctc_blank < 0)
+        return nullptr;
+    const int blank_id = use_rec ? c->m.hp.rec_ctc_blank : c->m.ctc_blank;
+    auto* wrap = new cohere_v2_spotter();
+    const std::string lang_copy = (language && *language) ? language : "auto";
+    wrap->impl = cohere_v2_spotter_impl::compile_from_encoder(
+        terms, n_terms, blank_id, params,
+        [c, use_rec, lang_copy](const std::string& surf) {
+            return use_rec ? encode_aed_ctc_labels_internal(c->m, surf)
+                           : encode_ctc_labels_internal(c->m, surf, lang_copy.c_str());
+        },
+        &c->m.casefold, lang_copy.c_str());
+    return wrap;
+}
+
+extern "C" struct cohere_v2_spotter* cohere_v2_spotter_create_pretokenized(
+    const struct cohere_v2_spotter_term* terms, int n_terms, const int32_t* flat_labels, const int32_t* label_offsets,
+    int blank_id, struct cohere_v2_spotter_params params) {
+    auto* wrap = new cohere_v2_spotter();
+    wrap->impl = cohere_v2_spotter_impl::compile_pretokenized(terms, n_terms, flat_labels, label_offsets, blank_id, params);
+    return wrap;
+}
+
+extern "C" void cohere_v2_spotter_free(struct cohere_v2_spotter* spotter) {
+    if (!spotter)
+        return;
+    delete spotter->impl;
+    delete spotter;
+}
+
+extern "C" int cohere_v2_spotter_num_terms(const struct cohere_v2_spotter* spotter) {
+    return (spotter && spotter->impl) ? (int)spotter->impl->all_terms.size() : 0;
+}
+
+extern "C" int cohere_v2_spotter_num_indexed(const struct cohere_v2_spotter* spotter) {
+    return (spotter && spotter->impl) ? (int)spotter->impl->indexed_to_all.size() : 0;
+}
+
+extern "C" struct cohere_v2_spotter_result* cohere_v2_spotter_spot_logits(
+    const struct cohere_v2_spotter* spotter, const float* ctc_logits, int T_enc, int V_ctc, const float* wb_logits,
+    int T_mel, int frame_offset, bool logits_are_log_probs, const char* prev_context) {
+    if (!spotter || !spotter->impl)
+        return nullptr;
+    return cohere_v2_spotter_impl::spot_logits(
+        *spotter->impl, ctc_logits, T_enc, V_ctc, wb_logits, T_mel, frame_offset, logits_are_log_probs, prev_context);
+}
+
+extern "C" void cohere_v2_spotter_result_free(struct cohere_v2_spotter_result* r) {
+    if (r)
+        cohere_v2_spotter_impl::free_result(r);
+}
+
+extern "C" float cohere_v2_ctc_score_window(const float* ctc_logits, int T_enc, int V_ctc, const int32_t* labels,
+                                            int n_labels, int start_frame, int end_frame, int blank_id,
+                                            bool logits_are_log_probs) {
+    return cohere_v2_spotter_impl::score_ctc_window(
+        ctc_logits, T_enc, V_ctc, labels, n_labels, start_frame, end_frame, blank_id, logits_are_log_probs);
+}
+
+extern "C" void cohere_v2_set_spotter(struct cohere_v2_context* c, const struct cohere_v2_spotter* spotter) {
+    if (!c)
+        return;
+    c->spotter = (spotter && spotter->impl) ? spotter->impl : nullptr;
+}
+
+extern "C" void cohere_v2_set_previous_context(struct cohere_v2_context* c, const char* prev_text) {
+    if (!c)
+        return;
+    c->prev_context = (prev_text && *prev_text) ? prev_text : "";
+}
+
+extern "C" const struct cohere_v2_spotter_result* cohere_v2_get_last_spot_result(
+    const struct cohere_v2_context* c) {
+    return c ? c->last_spot_result : nullptr;
+}
+
+extern "C" float cohere_v2_verified_similarity(const char* a, const char* b, const char* language) {
+    return cohere_v2_verified::multilingual_similarity(a ? a : "", b ? b : "", language ? language : "");
+}
+
+extern "C" bool cohere_v2_is_ortho_variant(const char* canonical, const char* surface) {
+    return cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(canonical ? canonical : "", surface ? surface : "");
 }
 
 extern "C" void cohere_v2_set_beam_size(struct cohere_v2_context* c, int beam_size) {
@@ -2980,6 +3377,8 @@ extern "C" float* cohere_v2_bridge(struct cohere_v2_context* c, const float* enc
 }
 
 extern "C" float* cohere_v2_ctc_logits(struct cohere_v2_context* c, const float* enc, int T_enc, int* out_V) {
+    if (!c || !c->m.ctc_w)
+        return nullptr;
     auto out = run_linear(c, enc, T_enc, c->m.ctc_w, c->m.ctc_b, "ctc");
     if (out.empty())
         return nullptr;
@@ -2990,7 +3389,7 @@ extern "C" float* cohere_v2_ctc_logits(struct cohere_v2_context* c, const float*
 extern "C" int cohere_v2_build_prompt(struct cohere_v2_context* c, const char* language, const char* mode, int32_t* out,
                                       int cap) {
     std::vector<int32_t> p;
-    if (!build_prompt(c->m, language, mode, p))
+    if (!build_prompt(c->m, language, mode, p, &c->context_prompt_ids))
         return -1;
     for (int i = 0; i < (int)p.size() && i < cap; i++)
         out[i] = p[i];
@@ -3026,7 +3425,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
     transcription_workspace workspace{c};
     const auto& hp = c->m.hp;
     std::vector<int32_t> prompt;
-    if (!build_prompt(c->m, language, mode, prompt)) {
+    if (!build_prompt(c->m, language, mode, prompt, &c->context_prompt_ids)) {
         fprintf(stderr, "%s: unsupported language '%s' or mode '%s'\n", kTag, language ? language : "",
                 mode ? mode : "");
         return nullptr;
@@ -3036,9 +3435,34 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
     std::vector<std::string> texts;
     std::vector<word_time> words;
     std::string align_error;
-    const bool want_words = c->params.word_timestamps && word_timestamps;
+    if (c->last_spot_result) {
+        cohere_v2_spotter_impl::free_result(c->last_spot_result);
+        c->last_spot_result = nullptr;
+    }
+    const bool want_words = c->params.word_timestamps && word_timestamps && (c->m.ctc_w != nullptr);
+    const bool spot_use_rec = (c->spotter != nullptr && c->m.rec_ctc_w != nullptr && c->spotter->blank_id == hp.rec_ctc_blank);
+    const bool has_spotter = (c->spotter != nullptr && (spot_use_rec || c->m.ctc_w != nullptr));
+    const bool spot_verified = has_spotter && c->spotter->params.verified_precision;
+    const bool spot_auto_prompt = has_spotter && c->spotter->params.auto_prompt && !spot_verified;
+    const bool want_ctc = want_words || (has_spotter && !spot_use_rec) || (spot_verified && c->m.ctc_w != nullptr);
+    const bool want_rec_ctc = has_spotter && spot_use_rec;
+    const bool want_wb =
+        (want_words && c->params.timestamp_mode != COHERE_V2_TIMESTAMPS_CTC && c->m.wb_enc_w != nullptr) ||
+        (has_spotter && c->spotter->params.use_boundary_head && c->m.wb_enc_w != nullptr) ||
+        (spot_verified && c->m.wb_enc_w != nullptr);
     const std::string lang = (language && *language) ? language : "auto";
     double offset_s = 0.0;
+    int spot_frame_offset = 0;
+    double total_spot_ms = 0.0;
+    std::vector<cohere_v2_spotter_result*> chunk_spot_results;
+    struct SpotGuard {
+        std::vector<cohere_v2_spotter_result*>& v;
+        ~SpotGuard() {
+            for (auto* p : v)
+                if (p)
+                    cohere_v2_spotter_impl::free_result(p);
+        }
+    } spot_guard{chunk_spot_results};
     using clk = std::chrono::steady_clock;
     static const bool bench = std::getenv("CRISPASR_COHERE_V2_BENCH") != nullptr;
     auto ms = [](clk::time_point x, clk::time_point y) {
@@ -3047,26 +3471,61 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
     const int clip_s = c->chunk_s > 0 ? std::min(c->chunk_s, hp.max_clip_s) : hp.max_clip_s;
     const auto spans = chunks(samples, n, hp.sample_rate, clip_s, hp.chunk_search_s);
     // CRISPASR_COHERE_V2_BATCH=N: encode N chunks, then decode them together (greedy, eager attention only).
-    // N = 1 runs mel -> encoder -> decode per chunk exactly as before.
+    // When CTC auto-prompting is active, decode per chunk so each chunk uses its own spotted <|startofcontext|>.
     const size_t group =
-        (c->batch > 1 && c->params.beam_size <= 1 && !c->flash && spans.size() > 1) ? (size_t)c->batch : 1;
+        (!spot_auto_prompt && !spot_verified && c->batch > 1 && c->params.beam_size <= 1 && !c->flash && spans.size() > 1)
+            ? (size_t)c->batch
+            : 1;
+    auto build_spot_prompt = [&](const cohere_v2_spotter_result* sr, std::vector<int32_t>& out_prompt) -> bool {
+        std::vector<int32_t> ctx_ids;
+        if (sr && sr->context_prompt && *sr->context_prompt) {
+            const auto t = cohere_v2_hotwords::metaspace(std::string(sr->context_prompt));
+            ctx_ids = core_spm_bpe::bpe_merge(t, c->m.spm_tok2id, c->m.merge_rank);
+            const int cap = c->spotter->params.max_prompt_tokens > 0 ? c->spotter->params.max_prompt_tokens : 280;
+            if ((int)ctx_ids.size() > cap)
+                ctx_ids.resize((size_t)cap);
+        }
+        return build_prompt(c->m, language, mode, out_prompt, &ctx_ids);
+    };
     auto encode = [&](chunk_state& st) {
         const auto t0 = clk::now();
         st.mel = compute_mel(c->m, samples + st.a, st.b - st.a, st.T);
         const auto t1 = clk::now();
         const bool ok = st.T > 0 && run_encoder(c, st.mel.data(), st.T, st.enc, st.T_enc, nullptr, 0,
-                                                want_words ? &st.h_ctc : nullptr, want_words ? &st.h_wb : nullptr);
+                                                want_ctc ? &st.h_ctc : nullptr, want_wb ? &st.h_wb : nullptr,
+                                                want_rec_ctc ? &st.h_rec_ctc : nullptr);
         st.mel_ms = ms(t0, t1);
         st.enc_ms = ms(t1, clk::now());
         return ok;
     };
+    std::vector<int32_t> active_prompt = prompt;
     auto decode_part = [&](chunk_state& st) {
         if (!encode(st))
             return false;
+        const std::vector<int32_t>* use_p = &active_prompt;
+        std::vector<int32_t> part_prompt;
+        const auto& part_spot_buf = spot_use_rec ? st.h_rec_ctc : st.h_ctc;
+        const int part_spot_V = spot_use_rec ? (int)c->m.rec_ctc_w->ne[1] : (c->m.ctc_w ? (int)c->m.ctc_w->ne[1] : 0);
+        if (spot_auto_prompt && !part_spot_buf.empty() && part_spot_V > 0) {
+            const int valid_f = std::min((st.T + 7) / 8, st.T_enc);
+            auto* sr = cohere_v2_spotter_impl::spot_logits(
+                *c->spotter, part_spot_buf.data(), valid_f, part_spot_V,
+                want_wb && !st.h_wb.empty() ? st.h_wb.data() : nullptr, want_wb ? st.T : 0, 0, false,
+                c->prev_context.empty() ? nullptr : c->prev_context.c_str(), 0.0f);
+            if (sr && build_spot_prompt(sr, part_prompt))
+                use_p = &part_prompt;
+            if (sr)
+                cohere_v2_spotter_impl::free_result(sr);
+        }
+        std::vector<float>().swap(st.h_rec_ctc);
+        if (!want_words) {
+            std::vector<float>().swap(st.h_ctc);
+            std::vector<float>().swap(st.h_wb);
+        }
         const auto t0 = clk::now();
-        if (!greedy(c, st.enc.data(), st.T_enc, prompt, c->params.max_new_tokens, st.ids, &st.lp, nullptr))
+        if (!greedy(c, st.enc.data(), st.T_enc, *use_p, c->params.max_new_tokens, st.ids, &st.lp, nullptr))
             return false;
-        retry_repetitive_decode(c, st.enc.data(), st.T_enc, prompt, st.ids, st.lp);
+        retry_repetitive_decode(c, st.enc.data(), st.T_enc, *use_p, st.ids, st.lp);
         st.dec_ms = ms(t0, clk::now());
         return true;
     };
@@ -3079,9 +3538,120 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
             st.b = spans[g0 + k].second;
             if (!encode(st))
                 return nullptr;
-            if (group == 1) {
+            active_prompt = prompt;
+            const auto& spot_buf = spot_use_rec ? st.h_rec_ctc : st.h_ctc;
+            const int spot_V = spot_use_rec ? (int)c->m.rec_ctc_w->ne[1] : (c->m.ctc_w ? (int)c->m.ctc_w->ne[1] : 0);
+            cohere_v2_spotter_result* chunk_sr = nullptr;
+            int chunk_valid_f = std::min((st.T + 7) / 8, st.T_enc);
+            if (has_spotter && !spot_buf.empty() && spot_V > 0) {
+                const float ch_off_s = (float)(st.a / (double)hp.sample_rate);
+                auto* sr = cohere_v2_spotter_impl::spot_logits(
+                    *c->spotter, spot_buf.data(), chunk_valid_f, spot_V,
+                    want_wb && !st.h_wb.empty() ? st.h_wb.data() : nullptr, want_wb ? st.T : 0,
+                    spot_verified ? 0 : spot_frame_offset, false,
+                    spot_verified ? nullptr : (c->prev_context.empty() ? nullptr : c->prev_context.c_str()),
+                    spot_verified ? 0.0f : ch_off_s);
+                spot_frame_offset += chunk_valid_f;
+                if (sr) {
+                    total_spot_ms += sr->spot_ms;
+                    chunk_spot_results.push_back(sr);
+                    chunk_sr = sr;
+                    if (spot_auto_prompt)
+                        build_spot_prompt(sr, active_prompt);
+                }
+                if (!spot_verified) {
+                    std::vector<float>().swap(st.h_rec_ctc);
+                    if (!want_words) {
+                        std::vector<float>().swap(st.h_ctc);
+                        std::vector<float>().swap(st.h_wb);
+                    }
+                }
+            }
+            if (spot_verified) {
                 const auto t_dec = clk::now();
-                if (!greedy(c, st.enc.data(), st.T_enc, prompt, c->params.max_new_tokens, st.ids, &st.lp, nullptr))
+                std::vector<int32_t> empty_prompt;
+                build_prompt(c->m, language, mode, empty_prompt, nullptr);
+                active_prompt = empty_prompt;
+                {
+                    decode_scratch v_guard{c};
+                    if (!ensure_kv(c) || !prepare_cross(c, st.enc.data(), st.T_enc))
+                        return nullptr;
+                    if (!greedy(c, st.enc.data(), st.T_enc, empty_prompt, c->params.max_new_tokens, st.ids, &st.lp,
+                                nullptr, true))
+                        return nullptr;
+                    if (!excessive_repetition(st.ids)) {
+                        const std::string base_text = detok(c->m, st.ids);
+                        if (!base_text.empty()) {
+                            std::vector<cohere_v2_verified::WordStamp> bw;
+                            if (c->m.ctc_w && !st.h_ctc.empty()) {
+                                std::vector<word_time> cw;
+                                std::string aerr;
+                                const bool use_wb_align = (c->m.wb_enc_w != nullptr && !st.h_wb.empty());
+                                bool ok_al = align_words(c, base_text, lang, st.mel.data(), st.T, st.h_ctc, st.h_wb,
+                                                         st.T_enc, use_wb_align, cw, aerr);
+                                if (!ok_al && use_wb_align)
+                                    ok_al = align_words(c, base_text, lang, st.mel.data(), st.T, st.h_ctc, st.h_wb,
+                                                        st.T_enc, false, cw, aerr);
+                                if (ok_al) {
+                                    bw.reserve(cw.size());
+                                    for (const auto& w : cw)
+                                        bw.push_back({w.word, (float)w.t0, (float)w.t1});
+                                }
+                            }
+                            cohere_v2_verified::VerifiedConfig vcfg;
+                            if (c->spotter->params.verified_max_prompt_terms > 0)
+                                vcfg.max_prompt_terms = c->spotter->params.verified_max_prompt_terms;
+                            if (c->spotter->params.verified_max_prompt_tokens > 0)
+                                vcfg.max_prompt_tokens = c->spotter->params.verified_max_prompt_tokens;
+                            if (c->spotter->params.verified_time_overlap_pad_s > 0.0f)
+                                vcfg.time_overlap_pad_s = c->spotter->params.verified_time_overlap_pad_s;
+                            cohere_v2_verified::Callbacks vcb;
+                            vcb.tokenize_aed = [&](const std::string& txt) {
+                                const auto ms_t = cohere_v2_hotwords::metaspace(txt);
+                                return core_spm_bpe::bpe_merge(ms_t, c->m.spm_tok2id, c->m.merge_rank);
+                            };
+                            vcb.run_prompted_decode = [&](const std::string& p_str) -> std::string {
+                                auto ctx_ids = vcb.tokenize_aed(p_str);
+                                if ((int)ctx_ids.size() > vcfg.max_prompt_tokens)
+                                    ctx_ids.resize((size_t)vcfg.max_prompt_tokens);
+                                std::vector<int32_t> p_prompt;
+                                if (!build_prompt(c->m, language, mode, p_prompt, &ctx_ids))
+                                    return {};
+                                std::vector<int32_t> p_ids;
+                                if (!greedy(c, st.enc.data(), st.T_enc, p_prompt, c->params.max_new_tokens, p_ids,
+                                            nullptr, nullptr, true))
+                                    return {};
+                                return detok(c->m, p_ids);
+                            };
+                            vcb.score_aed = [&](const std::vector<int32_t>& cand_ids, float& sum_lp,
+                                                std::vector<float>& tok_lps) {
+                                return score_sequence_aed(c, empty_prompt, cand_ids, sum_lp, tok_lps);
+                            };
+                            vcb.encode_ctc = [&](const std::string& txt) {
+                                return spot_use_rec ? encode_aed_ctc_labels_internal(c->m, txt)
+                                                    : encode_ctc_labels_internal(c->m, txt, lang.c_str());
+                            };
+                            const std::string final_text = cohere_v2_verified::run_verified_precision_chunk(
+                                base_text, bw, *c->spotter, chunk_sr, lang,
+                                !spot_buf.empty() ? spot_buf.data() : nullptr, chunk_valid_f, spot_V,
+                                c->spotter->blank_id, false, vcfg, vcb, nullptr);
+                            if (final_text != base_text) {
+                                st.verified_text_override = final_text;
+                                st.ids = vcb.tokenize_aed(final_text);
+                                st.lp.assign(st.ids.size(), 0.0f);
+                            }
+                        }
+                    }
+                }
+                std::vector<float>().swap(st.h_rec_ctc);
+                if (!want_words) {
+                    std::vector<float>().swap(st.h_ctc);
+                    std::vector<float>().swap(st.h_wb);
+                }
+                st.dec_ms = ms(t_dec, clk::now());
+            } else if (group == 1) {
+                const auto t_dec = clk::now();
+                if (!greedy(c, st.enc.data(), st.T_enc, active_prompt, c->params.max_new_tokens, st.ids, &st.lp, nullptr))
                     return nullptr;
                 st.dec_ms = ms(t_dec, clk::now());
             }
@@ -3122,7 +3692,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
             }
             const double t0 = st.a / (double)hp.sample_rate, t1 = st.b / (double)hp.sample_rate;
             const auto retry_start = clk::now();
-            const bool recovered = retry_repetitive_decode(c, st.enc.data(), st.T_enc, prompt, st.ids, st.lp);
+            const bool recovered = retry_repetitive_decode(c, st.enc.data(), st.T_enc, active_prompt, st.ids, st.lp);
             st.dec_ms += ms(retry_start, clk::now());
             std::vector<chunk_state> parts;
             if (recovered || !decode_in_parts(samples, st.a, st.b, hp.sample_rate, hp.hop, decode_part, parts)) {
@@ -3147,7 +3717,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
         }
         for (auto& st : done) {
             const auto t_ts = clk::now();
-            const std::string t = detok(c->m, st.ids);
+            const std::string t = !st.verified_text_override.empty() ? st.verified_text_override : detok(c->m, st.ids);
             if (c->params.verbosity > 1)
                 fprintf(stderr, "%s: chunk %.2f-%.2f s, %d frames, %zu tokens: %s\n", kTag,
                         st.a / (double)hp.sample_rate, st.b / (double)hp.sample_rate, st.T_enc, st.ids.size(),
@@ -3157,8 +3727,9 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
             if (want_words && !t.empty()) {
                 std::vector<word_time> cw;
                 std::string err;
+                const bool use_wb = (c->params.timestamp_mode != COHERE_V2_TIMESTAMPS_CTC) && (c->m.wb_enc_w != nullptr);
                 if (align_words(c, t, lang, st.mel.data(), st.T, st.h_ctc, st.h_wb, st.T_enc,
-                                c->params.timestamp_mode != COHERE_V2_TIMESTAMPS_CTC, cw, err)) {
+                                use_wb, cw, err)) {
                     for (auto& w : cw)
                         words.push_back({w.word, offset_s + w.t0, offset_s + w.t1});
                 } else {
@@ -3189,6 +3760,14 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
             all_ids.insert(all_ids.end(), st.ids.begin(), st.ids.end());
             all_lp.insert(all_lp.end(), st.lp.begin(), st.lp.end());
         }
+    }
+    if (has_spotter) {
+        c->last_spot_result = cohere_v2_spotter_impl::merge_chunk_spot_results(
+            *c->spotter, chunk_spot_results, c->prev_context.empty() ? nullptr : c->prev_context.c_str(),
+            total_spot_ms);
+        if (bench)
+            fprintf(stderr, "%s: bench ctc_spot: %.2f ms (%d spotted, %d indexed)\n", kTag,
+                    total_spot_ms, c->last_spot_result->n_spotted, (int)c->spotter->indexed_to_all.size());
     }
     std::string joined;
     for (auto& t : texts)

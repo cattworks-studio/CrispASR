@@ -16,6 +16,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <fstream> // KIITA_CTC_SPOTTER_PATCH_V2
+#include <sstream>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -57,6 +60,101 @@ public:
         if (!ctx_) {
             fprintf(stderr, "crispasr[cohere_v2]: failed to load model '%s'\n", p.model.c_str());
             return false;
+        }
+        // KIITA_CONTEXT_PROMPT_PATCH_V1
+        if (!p.context.empty()) {
+            cohere_v2_set_context_prompt(ctx_, p.context.c_str(), 280);
+        }
+        if (const char* gp = std::getenv("CRISPASR_COHERE_V2_GLOSSARY"); gp && *gp) {
+            std::ifstream gf(gp);
+            if (gf.is_open()) {
+                std::vector<std::string> canons, surfs;
+                std::vector<int32_t> tiers;
+                std::vector<uint32_t> flags;
+                std::string line;
+                while (std::getline(gf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                        line.pop_back();
+                    if (line.empty() || line[0] == '#')
+                        continue;
+                    std::string c_col, s_col, t_col, f_col;
+                    std::istringstream iss(line);
+                    std::getline(iss, c_col, '\t');
+                    if (!std::getline(iss, s_col, '\t') || s_col.empty())
+                        s_col = c_col;
+                    int32_t tier = COHERE_V2_TIER_LIBRARY;
+                    if (std::getline(iss, t_col, '\t') && !t_col.empty()) {
+                        if (t_col == "always_on" || t_col == "0") tier = COHERE_V2_TIER_ALWAYS_ON;
+                        else if (t_col == "core" || t_col == "1") tier = COHERE_V2_TIER_CORE;
+                        else tier = COHERE_V2_TIER_LIBRARY;
+                    }
+                    uint32_t fl = COHERE_V2_TERM_NONE;
+                    if (std::getline(iss, f_col, '\t') && !f_col.empty())
+                        fl = (uint32_t)std::strtoul(f_col.c_str(), nullptr, 10);
+                    canons.push_back(std::move(c_col));
+                    surfs.push_back(std::move(s_col));
+                    tiers.push_back(tier);
+                    flags.push_back(fl);
+                }
+                std::vector<cohere_v2_spotter_term> cterms(canons.size());
+                for (size_t i = 0; i < canons.size(); ++i) {
+                    cterms[i].canonical = canons[i].c_str();
+                    cterms[i].surface = surfs[i].c_str();
+                    cterms[i].tier = tiers[i];
+                    cterms[i].weight = 1.0f;
+                    cterms[i].flags = flags[i];
+                }
+                cohere_v2_spotter_params sp = cohere_v2_spotter_default_params();
+                bool use_verified = false;
+                if (cohere_v2_has_rec_ctc(ctx_)) {
+                    use_verified = true;
+                    if (const char* v = std::getenv("CRISPASR_COHERE_V2_VERIFIED"); v && *v)
+                        use_verified = (std::strcmp(v, "0") != 0);
+                    sp.stage_a_min_mean_logp = -9.0f;
+                    sp.stage_a_top_k = 250;
+                    if (use_verified) {
+                        // Exact Kiita Nano v1.5.0 vp4.1 verified precision preset
+                        sp.use_max_shifted_logits = false;
+                        sp.min_llr_per_label = -3.6f;
+                        sp.stage_b_top_k = 16;
+                        sp.use_boundary_head = true;
+                        sp.boundary_weight = 0.05f;
+                        sp.auto_prompt = true;
+                        sp.keep_core_always_active = false;
+                        sp.max_always_active_core = 0;
+                        sp.max_prompt_terms = 8;
+                        sp.max_prompt_tokens = 128;
+                        sp.include_aliases_in_prompt = false;
+                        sp.include_localized_in_prompt = true;
+                        sp.index_lowercase_variant = true;
+                        sp.index_non_orthographic_aliases = false;
+                        sp.max_internal_blank_frames = 6;
+                        sp.max_span_frames_per_label = 4.0f;
+                        sp.max_occurrences_per_term = 3;
+                        sp.wb_window_mel_frames = 12;
+                        sp.verified_precision = true;
+                        sp.verified_max_prompt_terms = 8;
+                        sp.verified_max_prompt_tokens = 128;
+                        sp.verified_time_overlap_pad_s = 0.45f;
+                    } else {
+                        sp.min_llr_per_label = -4.2f;
+                        sp.use_max_shifted_logits = true;
+                    }
+                }
+                if (const char* v = std::getenv("CRISPASR_COHERE_V2_SPOT_MIN_LLR"); v && *v)
+                    sp.min_llr_per_label = std::strtof(v, nullptr);
+                if (const char* v = std::getenv("CRISPASR_COHERE_V2_SPOT_MAX_SHIFTED"); v && *v)
+                    sp.use_max_shifted_logits = (std::strcmp(v, "0") != 0);
+                const char* glang = (p.language.empty() || p.language == "auto") ? nullptr : p.language.c_str();
+                spotter_ = cohere_v2_spotter_create(ctx_, cterms.data(), (int)cterms.size(), glang, sp);
+                if (spotter_) {
+                    cohere_v2_set_spotter(ctx_, spotter_);
+                    if (!p.no_prints)
+                        fprintf(stderr, "crispasr[cohere_v2]: compiled %sCTC spotter (%d indexed / %d terms) from '%s'\n",
+                                use_verified ? "vp4.1 verified " : "",
+                                cohere_v2_spotter_num_indexed(spotter_), cohere_v2_spotter_num_terms(spotter_), gp);
+                }
+            }
         }
         if (!p.hotwords.empty()) {
             const auto hw = core_context_bias::parse_hotwords(p.hotwords);
@@ -112,6 +210,14 @@ public:
         }
         if (r->align_error && !params.no_prints)
             fprintf(stderr, "crispasr[cohere_v2]: word timestamps: %s\n", r->align_error);
+        if (spotter_ && std::getenv("CRISPASR_COHERE_V2_SPOT_PRINT") && !params.no_prints) {
+            if (const auto* sr = cohere_v2_get_last_spot_result(ctx_)) {
+                fprintf(stderr, "crispasr[cohere_v2]: ctc_spot %.2f ms, %d hits:", sr->spot_ms, sr->n_spotted);
+                for (int i = 0; i < sr->n_spotted && i < 12; ++i)
+                    fprintf(stderr, " %s(%.2f@%.2f-%.2fs)", sr->spotted[i].canonical, sr->spotted[i].llr_per_label, sr->spotted[i].start_s, sr->spotted[i].end_s);
+                fprintf(stderr, "\n");
+            }
+        }
         out.push_back(std::move(seg));
         cohere_v2_result_free(r);
         return out;
@@ -119,13 +225,19 @@ public:
 
     void shutdown() override {
         if (ctx_) {
+            cohere_v2_set_spotter(ctx_, nullptr);
             cohere_v2_free(ctx_);
             ctx_ = nullptr;
+        }
+        if (spotter_) {
+            cohere_v2_spotter_free(spotter_);
+            spotter_ = nullptr;
         }
     }
 
 private:
     cohere_v2_context* ctx_ = nullptr;
+    cohere_v2_spotter* spotter_ = nullptr;
 };
 
 } // namespace

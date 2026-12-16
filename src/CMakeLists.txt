@@ -1238,9 +1238,15 @@ endif()
 # Cohere Transcribe 2 / Nano (cohere_asr_v2) — FastConformer (RoPE, RMSNorm,
 # SwiGLU) + GQA decoder. Separate from `cohere` so v1 GGUFs are untouched.
 # ---------------------------------------------------------------------------
+# KIITA_CTC_SPOTTER_PATCH_V2
+# KIITA_VERIFIED_PRECISION_PATCH_V4
 add_library(cohere_v2 STATIC
             cohere_v2.h
             cohere_v2.cpp
+            cohere_v2_spotter.h
+            cohere_v2_spotter.cpp
+            cohere_v2_verified.h
+            cohere_v2_verified.cpp
             )
 target_include_directories(cohere_v2 PUBLIC . ../include)
 target_compile_features   (cohere_v2 PUBLIC cxx_std_17)
@@ -1248,6 +1254,24 @@ set_target_properties(cohere_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries     (cohere_v2 PUBLIC ggml ggml-base Threads::Threads crispasr-core ctc-align)
 if(NOT MSVC)
     target_compile_options(cohere_v2 PRIVATE -O3)
+endif()
+
+# Lean standalone shared C-ABI library for Kiita / CATT desktop (cohere_v2 + spotter + ggml only)
+add_library(kiita_cohere_v2 SHARED
+            cohere_v2.h
+            cohere_v2.cpp
+            cohere_v2_spotter.h
+            cohere_v2_spotter.cpp
+            cohere_v2_verified.h
+            cohere_v2_verified.cpp
+            )
+target_include_directories(kiita_cohere_v2 PUBLIC . ../include)
+target_compile_features   (kiita_cohere_v2 PUBLIC cxx_std_17)
+target_compile_definitions(kiita_cohere_v2 PRIVATE COHERE_V2_BUILD)
+set_target_properties(kiita_cohere_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (kiita_cohere_v2 PUBLIC ggml ggml-base Threads::Threads crispasr-core ctc-align)
+if(NOT MSVC)
+    target_compile_options(kiita_cohere_v2 PRIVATE -O3)
 endif()
 
 # ---------------------------------------------------------------------------
