@@ -246,6 +246,14 @@ COHERE_V2_API void cohere_v2_set_previous_context(struct cohere_v2_context* ctx,
 // Inspect spotted terms & formatted context prompt from the most recent transcribe call (owned by ctx).
 COHERE_V2_API const struct cohere_v2_spotter_result* cohere_v2_get_last_spot_result(
     const struct cohere_v2_context* ctx);
+// KIITA_VERIFIED_PRECISION_PATCH_V5
+enum cohere_v2_verified_preset {
+    COHERE_V2_VERIFIED_STRICT   = 0,
+    COHERE_V2_VERIFIED_BALANCED = 1,
+    COHERE_V2_VERIFIED_LEGACY   = 2,
+};
+
+COHERE_V2_API bool cohere_v2_set_verified_preset(struct cohere_v2_context* ctx, int32_t preset);
 COHERE_V2_API float cohere_v2_verified_similarity(const char* a, const char* b, const char* language);
 COHERE_V2_API bool cohere_v2_is_ortho_variant(const char* canonical, const char* surface);
 

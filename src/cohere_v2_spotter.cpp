@@ -590,24 +590,32 @@ CompiledSpotter* compile_from_encoder(
         if (!passes_length_filter(stored.surface, params))
             continue;
 
-        auto try_index_surface = [&](const std::string& surf_variant) {
+        auto try_index_surface = [&](const std::string& surf_variant, cohere_v2_itn::VariantKind vkind) {
             std::vector<int32_t> labels = encode_fn(surf_variant);
             labels.erase(std::remove_if(labels.begin(), labels.end(),
                                         [blank_id](int32_t v) { return v < 0 || v == blank_id; }),
                          labels.end());
             if (labels.empty())
                 return;
+            if (vkind != cohere_v2_itn::VariantKind::Literal && labels.size() > 64)
+                return;
             DedupKey dk{stored.canonical_cf, labels};
             if (!seen_surface_labels.insert(std::move(dk)).second)
                 return;
             sp->indexed_to_all.push_back(all_idx);
+            sp->variant_kinds.push_back(vkind);
             sp->flat_labels.insert(sp->flat_labels.end(), labels.begin(), labels.end());
             sp->label_offsets.push_back((int32_t)sp->flat_labels.size());
         };
 
-        try_index_surface(stored.surface);
-        if (params.index_lowercase_variant && !stored.surface_cf.empty() && stored.surface_cf != stored.surface)
-            try_index_surface(stored.surface_cf);
+        if (params.index_lowercase_variant) {
+            const auto variants = cohere_v2_itn::generate_surface_variants(
+                stored.surface, stored.surface_cf, sp->language, 6);
+            for (const auto& v : variants)
+                try_index_surface(v.text, v.kind);
+        } else {
+            try_index_surface(stored.surface, cohere_v2_itn::VariantKind::Literal);
+        }
     }
     return sp;
 }
@@ -682,6 +690,7 @@ CompiledSpotter* compile_pretokenized(
             continue;
 
         sp->indexed_to_all.push_back(all_idx);
+        sp->variant_kinds.push_back(cohere_v2_itn::VariantKind::Literal);
         sp->flat_labels.insert(sp->flat_labels.end(), labels.begin(), labels.end());
         sp->label_offsets.push_back((int32_t)sp->flat_labels.size());
     }
@@ -936,18 +945,40 @@ cohere_v2_spotter_result* spot_logits(
         return res;
     }
 
-    const int k_keep = std::min(std::max(1, cfg.stage_a_top_k), (int)survivors.size());
     auto cmp_stage_a = [](const StageACand& a, const StageACand& b) {
         if (a.mean_logp != b.mean_logp)
             return a.mean_logp > b.mean_logp;
         return a.idx < b.idx;
     };
-    if (k_keep < (int)survivors.size()) {
-        std::partial_sort(survivors.begin(), survivors.begin() + k_keep, survivors.end(), cmp_stage_a);
-        survivors.resize((size_t)k_keep);
-    } else {
-        std::sort(survivors.begin(), survivors.end(), cmp_stage_a);
+    const int canon_budget = std::max(1, cfg.stage_a_top_k);
+    const int extra_var_budget = std::max(1, canon_budget / 4);
+    std::sort(survivors.begin(), survivors.end(), cmp_stage_a);
+    if ((int)survivors.size() > canon_budget) {
+        // Canonical-first Stage-A shortlist: rank best variant per canonical first so
+        // multi-variant terms never crowd out other dictionary entries, then allocate
+        // up to +25% extra Stage-B budget for competitive runner-up variants.
+        std::vector<StageACand> selected;
+        std::vector<StageACand> runner_ups;
+        selected.reserve((size_t)(canon_budget + extra_var_budget));
+        runner_ups.reserve((size_t)extra_var_budget);
+        std::unordered_set<std::string> seen_canons;
+        seen_canons.reserve((size_t)canon_budget * 2);
+        for (const auto& sc : survivors) {
+            const int32_t aidx = spotter.indexed_to_all[(size_t)sc.idx];
+            const std::string& ccf = spotter.all_terms[(size_t)aidx].canonical_cf;
+            if (seen_canons.insert(ccf).second) {
+                selected.push_back(sc);
+                if ((int)selected.size() >= canon_budget)
+                    break;
+            } else if ((int)runner_ups.size() < extra_var_budget) {
+                runner_ups.push_back(sc);
+            }
+        }
+        for (const auto& ru : runner_ups)
+            selected.push_back(ru);
+        survivors.swap(selected);
     }
+    const int k_keep = (int)survivors.size();
 
     // --- Gather compact relative emission table [T_enc x U] for Stage-A survivor tokens ONLY ---
     const int32_t clamped_blank = std::max(0, std::min(spotter.blank_id, V_ctc - 1));
@@ -1087,10 +1118,14 @@ cohere_v2_spotter_result* spot_logits(
         }
 
         if (use_dur) {
+            const int eff_gap =
+                (cfg.max_internal_blank_frames > 0 && M >= 10)
+                    ? std::min(12, cfg.max_internal_blank_frames + 4)
+                    : cfg.max_internal_blank_frames;
             viterbi_duration_aware_candidate(
                 rel_sub.data(), T_enc, U,
                 remapped_labels.data(), M, remapped_blank,
-                cfg.max_internal_blank_frames, cfg.max_span_frames_per_label,
+                eff_gap, cfg.max_span_frames_per_label,
                 max_occ, cfg.min_llr_per_label,
                 state_tok, can_skip, dp, nxt, st, nxt_st, blank_run, nxt_br, spans_buf);
             for (const auto& spn : spans_buf)
@@ -1244,6 +1279,75 @@ bool score_ctc_window_checked(
             if (st >= 2 && can_skip[st])
                 v = logaddexp_d(v, alpha[st - 2]);
             nxt[st] = v + ((double)row[state_tok[st]] - lz);
+        }
+        alpha.swap(nxt);
+    }
+
+    const double total = logaddexp_d(alpha[(size_t)(s_len - 1)], alpha[(size_t)(s_len - 2)]);
+    if (!std::isfinite(total))
+        return false;
+    out_score = (float)total;
+    return true;
+}
+
+bool score_ctc_window_relative_checked(
+    const float* ctc_logits,
+    int T_enc,
+    int V_ctc,
+    const int32_t* labels,
+    int n_labels,
+    int start_frame,
+    int end_frame,
+    int blank_id,
+    float& out_score) {
+
+    if (!labels || n_labels <= 0) {
+        out_score = 0.0f;
+        return true;
+    }
+    if (!ctc_logits || T_enc <= 0 || V_ctc <= 0 || blank_id < 0 || blank_id >= V_ctc)
+        return false;
+
+    const int s = std::max(0, start_frame);
+    const int e = std::min(T_enc, end_frame);
+    const int W = e - s;
+    int min_frames = n_labels;
+    for (int i = 0; i < n_labels; ++i) {
+        if (labels[i] < 0 || labels[i] >= V_ctc || labels[i] == blank_id)
+            return false;
+        if (i > 0 && labels[i] == labels[i - 1])
+            ++min_frames;
+    }
+    if (W < min_frames)
+        return false;
+
+    const int s_len = 2 * n_labels + 1;
+    std::vector<int32_t> state_tok((size_t)s_len, blank_id);
+    std::vector<uint8_t> can_skip((size_t)s_len, 0);
+    for (int i = 0; i < n_labels; ++i) {
+        state_tok[2 * i + 1] = labels[i];
+        if (i > 0 && labels[i] != labels[i - 1])
+            can_skip[2 * i + 1] = 1;
+    }
+
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    std::vector<double> alpha((size_t)s_len, neg_inf);
+    std::vector<double> nxt((size_t)s_len, neg_inf);
+
+    {
+        const float* r0 = ctc_logits + (size_t)s * (size_t)V_ctc;
+        alpha[0] = (double)r0[state_tok[0]];
+        alpha[1] = (double)r0[state_tok[1]];
+    }
+
+    for (int t = 1; t < W; ++t) {
+        const float* row = ctc_logits + (size_t)(s + t) * (size_t)V_ctc;
+        nxt[0] = alpha[0] + (double)row[state_tok[0]];
+        for (int st = 1; st < s_len; ++st) {
+            double v = logaddexp_d(alpha[st], alpha[st - 1]);
+            if (st >= 2 && can_skip[st])
+                v = logaddexp_d(v, alpha[st - 2]);
+            nxt[st] = v + (double)row[state_tok[st]];
         }
         alpha.swap(nxt);
     }

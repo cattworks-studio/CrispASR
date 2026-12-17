@@ -25,7 +25,14 @@ struct WordStamp {
     float t1 = 0.0f;
 };
 
+enum class VerifiedPreset : int32_t {
+    Strict   = 0,
+    Balanced = 1,
+    Legacy   = 2,
+};
+
 struct VerifiedConfig {
+    VerifiedPreset preset = VerifiedPreset::Strict;
     int max_prompt_terms = 8;
     int max_prompt_tokens = 128;
     float time_overlap_pad_s = 0.45f;
@@ -71,6 +78,18 @@ struct Callbacks {
     // out_tok_lps has length cand_ids.size()).
     std::function<bool(const std::vector<int32_t>&, float& out_sum_lp, std::vector<float>& out_tok_lps)> score_aed;
     std::function<std::vector<int32_t>(const std::string&)> encode_ctc;
+    // Optional fast path: suffix-only teacher-forced AED scoring reusing baseline KV slots
+    // [0 .. P + prefix_len - 1) populated by greedy decode or an initial full baseline score_aed.
+    std::function<bool(const std::vector<int32_t>& cand_ids, size_t prefix_len, const std::vector<float>& base_tok_lps,
+                       float& out_sum_lp, std::vector<float>& out_tok_lps)>
+        score_aed_suffix;
+    // Optional fast path: reuse greedy baseline token log-probabilities when no prompted decode
+    // invalidated self-KV and detok/tokenize round-trip matches `base_ids` exactly.
+    const std::vector<int32_t>* greedy_base_ids = nullptr;
+    const std::vector<float>* greedy_base_lps = nullptr;
+    bool greedy_ended_eos = false;
+    float greedy_eos_lp = 0.0f;
+    bool greedy_kv_valid = false;
 };
 
 // Multilingual phonetic & orthographic similarity in [0.0, 1.0].

@@ -1,5 +1,6 @@
 // cohere_v2_verified.cpp — Baseline-preserving verified precision decoder (C++17).
 #include "cohere_v2_verified.h"
+#include "cohere_v2_itn.h"
 #include "cohere_v2_unicode_tables.inc"
 
 #include "core/unicode_categ.h"
@@ -7,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -249,7 +252,7 @@ float levenshtein_ratio_utf8(const std::string& a, const std::string& b) {
     return levenshtein_ratio_seq(decode_utf8_cps(a), decode_utf8_cps(b));
 }
 
-std::string phonetic_word_latin(const std::string& word) {
+std::string phonetic_word_latin(const std::string& word, bool hard_gy = false) {
     if (word.empty())
         return {};
     bool all_digits = true;
@@ -343,7 +346,7 @@ std::string phonetic_word_latin(const std::string& word) {
         } else if (ch == 'e' || ch == 'i' || ch == 'y') {
             raw.push_back('i');
             ++i;
-        } else if (ch == 'g' && (nxt == 'e' || nxt == 'i' || nxt == 'y') && nxt2 != '\0') {
+        } else if (ch == 'g' && (nxt == 'e' || nxt == 'i' || (!hard_gy && nxt == 'y')) && nxt2 != '\0') {
             raw.push_back('j');
             ++i;
         } else {
@@ -379,13 +382,13 @@ std::string strip_apos_ascii_fold(const std::string& text) {
     return out;
 }
 
-std::string latin_phonetic_key(const std::string& text) {
+std::string latin_phonetic_key(const std::string& text, bool hard_gy = false) {
     const std::string folded = strip_apos_ascii_fold(text);
     std::string joined;
     std::string cur;
     auto flush = [&]() {
         if (!cur.empty()) {
-            joined += phonetic_word_latin(cur);
+            joined += phonetic_word_latin(cur, hard_gy);
             cur.clear();
         }
     };
@@ -399,7 +402,7 @@ std::string latin_phonetic_key(const std::string& text) {
     std::string dedup;
     dedup.reserve(joined.size());
     for (char c : joined)
-        if (dedup.empty() || dedup.back() != c)
+        if (dedup.empty() || dedup.back() != c || (c >= '0' && c <= '9'))
             dedup.push_back(c);
     return dedup;
 }
@@ -449,9 +452,14 @@ float latin_similarity_pair(const std::string& a, const std::string& b) {
     if (ca == cb)
         return 1.0f;
     const float ortho = levenshtein_ratio_seq(ca, cb);
-    const std::string ka = latin_phonetic_key(a);
-    const std::string kb = latin_phonetic_key(b);
-    const float phon = phonetic_key_ratio(ka, kb);
+    const std::string ka = latin_phonetic_key(a, false);
+    const std::string kb = latin_phonetic_key(b, false);
+    float phon = phonetic_key_ratio(ka, kb);
+    if (ca.find("gy") != std::string::npos || cb.find("gy") != std::string::npos) {
+        const std::string ka2 = latin_phonetic_key(a, true);
+        const std::string kb2 = latin_phonetic_key(b, true);
+        phon = std::max(phon, phonetic_key_ratio(ka2, kb2) - 0.02f);
+    }
     if (ka == kb)
         return 0.85f + 0.15f * ortho;
     return 0.72f * phon + 0.28f * ortho;
@@ -1095,13 +1103,56 @@ bool is_trail_punct(uint32_t cp) {
            cp == 0x2014 || cp == 0x2013 || cp == '-' || cp == 0x2026 || cp == '/' || cp == '\\' || cp == '|';
 }
 
-void strip_span_punctuation(const std::string& raw, size_t base_byte, size_t& out_s, size_t& out_e, std::string& out_core) {
+void strip_span_punctuation(const std::string& raw, size_t base_byte, size_t& out_s, size_t& out_e, std::string& out_core,
+                            const std::string* full_text = nullptr) {
     auto sp = decode_utf8_spans(raw);
     size_t l = 0, r = sp.size();
-    while (l < r && is_lead_punct(sp[l].cp))
+    while (l < r && is_lead_punct(sp[l].cp)) {
+        // Preserve leading '(' for phone numbers like "(386) 555-0129" when matched by an internal ')'
+        if (sp[l].cp == '(' && l + 4 < r) {
+            bool has_inner_rparen = false;
+            for (size_t k = l + 1; k + 1 < r; ++k) {
+                if (sp[k].cp == ')') {
+                    has_inner_rparen = true;
+                    break;
+                }
+            }
+            if (has_inner_rparen)
+                break;
+        }
         ++l;
-    while (r > l && is_trail_punct(sp[r - 1].cp))
+    }
+    while (r > l && is_trail_punct(sp[r - 1].cp)) {
+        // Preserve trailing '.' inside "a.m." / "p.m." when followed by mid-sentence continuation
+        // so "November 3rd at 3 p.m. is" replaces cleanly as "November 3 at 3 PM is" without a stray '.'!
+        if (sp[r - 1].cp == '.' && r - l >= 4) {
+            const uint32_t c1 = sp[r - 2].cp;
+            const uint32_t c2 = sp[r - 3].cp;
+            const uint32_t c3 = sp[r - 4].cp;
+            const bool is_m = (c1 == 'm' || c1 == 'M');
+            const bool is_dot = (c2 == '.');
+            const bool is_ap = (c3 == 'a' || c3 == 'A' || c3 == 'p' || c3 == 'P');
+            if (is_m && is_dot && is_ap) {
+                bool sentence_end = false;
+                if (full_text != nullptr) {
+                    size_t nxt = base_byte + sp[r - 1].b1;
+                    while (nxt < full_text->size() &&
+                           ((*full_text)[nxt] == ' ' || (*full_text)[nxt] == '\t' || (*full_text)[nxt] == '\n'))
+                        ++nxt;
+                    if (nxt >= full_text->size()) {
+                        sentence_end = true;
+                    } else {
+                        const unsigned char ch = (unsigned char)(*full_text)[nxt];
+                        if (ch >= 'A' && ch <= 'Z')
+                            sentence_end = true;
+                    }
+                }
+                if (!sentence_end)
+                    break;
+            }
+        }
         --r;
+    }
     if (r > l && (sp[r - 1].cp == '\'' || sp[r - 1].cp == 0x2019)) {
         const bool had_lq = l > 0 && ((sp[l - 1].cp == '\'' && sp[r - 1].cp == '\'') ||
                                       ((sp[l - 1].cp == 0x2018 || sp[l - 1].cp == 0x2019) && sp[r - 1].cp == 0x2019));
@@ -1200,7 +1251,7 @@ std::vector<const WordStamp*> align_tokens_to_words(
         const std::string nw_t = norm_word_alnum(toks[i].raw, cf_tbl);
         if (nw_t.empty())
             continue;
-        const size_t search_end = std::min(nw, cursor + 4);
+        const size_t search_end = std::min(nw, cursor + 8);
         for (size_t j = cursor; j < search_end; ++j) {
             const std::string ww = norm_word_alnum(words[j].text, cf_tbl);
             if (!ww.empty() && (ww == nw_t || ww.find(nw_t) != std::string::npos || nw_t.find(ww) != std::string::npos)) {
@@ -1411,6 +1462,9 @@ struct VerifiedProposal {
     bool is_exact_cjk_homo = false;
     float spot_score = -1e9f;
     bool has_spot_score = false;
+    bool is_equiv_itn = false;
+    bool is_anchored_struct = false;
+    int matched_anchors = 0;
 };
 
 bool is_script_compatible_rescore(const std::string& repl, const std::string& eff_lang) {
@@ -1454,6 +1508,20 @@ bool is_already_rendered_at_hit(
             if (pos == std::string::npos)
                 return false;
             const size_t end = pos + repl.size();
+            // Word-boundary guard for ASCII-alnum tokens so "OK" never matches inside "BOOK"
+            auto is_alnum_byte = [](unsigned char c) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            };
+            if (!repl.empty() && is_alnum_byte((unsigned char)repl.front()) && pos > 0 &&
+                is_alnum_byte((unsigned char)base_text[pos - 1])) {
+                start = pos + 1;
+                continue;
+            }
+            if (!repl.empty() && is_alnum_byte((unsigned char)repl.back()) && end < base_text.size() &&
+                is_alnum_byte((unsigned char)base_text[end])) {
+                start = pos + 1;
+                continue;
+            }
             bool any = false;
             float t0 = 1e9f, t1 = -1e9f;
             for (const auto& ws : wspans) {
@@ -1478,6 +1546,20 @@ bool is_already_rendered_at_hit(
             if (pos == std::string::npos)
                 return false;
             const size_t end = pos + repl.size();
+            // Word-boundary guard for ASCII-alnum tokens so "OK" never matches inside "BOOK"
+            auto is_alnum_byte = [](unsigned char c) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            };
+            if (!repl.empty() && is_alnum_byte((unsigned char)repl.front()) && pos > 0 &&
+                is_alnum_byte((unsigned char)base_text[pos - 1])) {
+                start = pos + 1;
+                continue;
+            }
+            if (!repl.empty() && is_alnum_byte((unsigned char)repl.back()) && end < base_text.size() &&
+                is_alnum_byte((unsigned char)base_text[end])) {
+                start = pos + 1;
+                continue;
+            }
             bool any = false;
             float t0 = 1e9f, t1 = -1e9f;
             for (size_t i = 0; i < toks.size(); ++i) {
@@ -1604,6 +1686,310 @@ struct CjkHomoHit {
     int32_t tier;
 };
 
+// ---------------------------------------------------------------------------
+// Pre-compiled VerifiedIndex (built once per (CompiledSpotter, eff_lang))
+// Eliminates per-chunk rebuilds and removes the legacy 1,500-entry hard cap.
+// ---------------------------------------------------------------------------
+
+struct CompiledDeckEntry {
+    std::string repl;
+    std::string canonical;
+    int32_t tier = COHERE_V2_TIER_CORE;
+    int n_words = 1;
+    int compact_len = 0;
+    uint64_t ascii_mask = 0;
+    std::vector<uint32_t> sorted_cps;
+    std::vector<std::string> norm_words;
+    std::string compact_key;
+    std::string phon_key;
+    cohere_v2_itn::StructuredKind struct_kind = cohere_v2_itn::StructuredKind::None;
+    int min_span_w = 1;
+    int max_span_w = 4;
+};
+
+struct CompiledVerifiedIndex {
+    std::unordered_set<std::string> exact_protected;
+    std::unordered_map<std::string, int32_t> canon_to_all;
+    std::unordered_map<std::string, int32_t> surf_to_all;
+    std::vector<CompiledDeckEntry> entries;
+    std::unordered_map<std::string, std::vector<uint32_t>> exact_ortho_map;
+    std::unordered_map<std::string, std::vector<uint32_t>> phonetic_map;
+    std::unordered_map<std::string, std::vector<uint32_t>> anchor_postings;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> bigram_postings;
+    std::unordered_map<std::string, int> word_df;
+    // Structured entry lists by category for O(1)-gated 1..14 token ITN/structured matching
+    std::vector<uint32_t> struct_datetime;
+    std::vector<uint32_t> struct_email_url;
+    std::vector<uint32_t> struct_place_addr;
+    std::vector<uint32_t> struct_digits;
+    std::vector<uint32_t> struct_amount;
+    std::vector<uint32_t> struct_alnum_code;
+};
+
+inline uint64_t ascii_char_mask(const std::vector<uint32_t>& cps) {
+    uint64_t m = 0;
+    for (uint32_t cp : cps) {
+        if (cp >= 'a' && cp <= 'z')
+            m |= (1ULL << (cp - 'a'));
+        else if (cp >= '0' && cp <= '9')
+            m |= (1ULL << (26 + (cp - '0')));
+    }
+    return m;
+}
+
+inline std::vector<uint32_t> extract_compact_cps(
+    const std::string& s,
+    const std::unordered_map<uint32_t, std::string>* cf_tbl) {
+    std::vector<uint32_t> r;
+    const std::string cf = cohere_v2_spotter_impl::casefold_utf8(s, cf_tbl);
+    r.reserve(cf.size());
+    size_t i = 0;
+    while (i < cf.size()) {
+        const uint32_t cp = core_unicode::utf8_next(cf.data(), cf.size(), i);
+        const auto cat = core_unicode::category(cp);
+        if (core_unicode::is_letter(cat) || cat == core_unicode::CAT_N)
+            r.push_back(cp);
+    }
+    return r;
+}
+
+inline std::string compact_alnum_ascii_key(const std::string& s) {
+    const std::string f = strip_apos_ascii_fold(s);
+    std::string r;
+    r.reserve(f.size());
+    for (char c : f)
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            r.push_back(c);
+    return r;
+}
+
+inline int count_shared_exact_words(
+    const std::vector<std::string>& a_words,
+    const std::vector<std::string>& b_words,
+    const std::string& eff_lang,
+    const std::unordered_map<std::string, int>* word_df = nullptr) {
+    if (a_words.size() < 2 || b_words.size() < 2)
+        return 0;
+    int shared = 0;
+    for (const auto& wa : a_words) {
+        if (wa.size() < 2 || is_common_stopword(wa, eff_lang))
+            continue;
+        if (word_df) {
+            auto it = word_df->find(wa);
+            if (it != word_df->end() && it->second > 48)
+                continue;
+        }
+        for (const auto& wb : b_words) {
+            if (wa == wb) {
+                ++shared;
+                break;
+            }
+        }
+    }
+    return shared;
+}
+
+inline std::shared_ptr<const CompiledVerifiedIndex> get_or_build_verified_index(
+    const cohere_v2_spotter_impl::CompiledSpotter& spotter,
+    const std::string& eff_lang,
+    const std::unordered_map<uint32_t, std::string>* cf_tbl) {
+
+    {
+        std::lock_guard<std::mutex> lk(spotter.verified_index_mu);
+        if (spotter.verified_index && spotter.verified_index_lang == eff_lang)
+            return std::static_pointer_cast<const CompiledVerifiedIndex>(spotter.verified_index);
+    }
+
+    auto idx = std::make_shared<CompiledVerifiedIndex>();
+    idx->exact_protected.reserve(spotter.all_terms.size());
+    idx->canon_to_all.reserve(spotter.all_terms.size());
+    idx->surf_to_all.reserve(spotter.all_terms.size());
+
+    auto resolve_repl = [&](const cohere_v2_spotter_impl::SpotterTermRecord& rec) -> std::string {
+        if ((rec.flags & COHERE_V2_TERM_IS_LOCALIZED) != 0)
+            return rec.surface;
+        auto it = spotter.localized_for_lang.find(rec.canonical_cf);
+        if (it != spotter.localized_for_lang.end() && !it->second.empty())
+            return it->second;
+        return rec.canonical;
+    };
+
+    std::unordered_set<std::string> seen_r;
+    seen_r.reserve(spotter.all_terms.size());
+
+    for (size_t ai = 0; ai < spotter.all_terms.size(); ++ai) {
+        const auto& rec = spotter.all_terms[ai];
+        const bool is_non_ortho_alias =
+            (rec.flags & COHERE_V2_TERM_IS_ALIAS) != 0 &&
+            (rec.flags & COHERE_V2_TERM_IS_ORTHO_VARIANT) == 0 &&
+            !cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(rec.canonical, rec.surface);
+        if (!is_non_ortho_alias) {
+            const bool is_primary = (rec.flags & (COHERE_V2_TERM_IS_ALIAS | COHERE_V2_TERM_IS_ORTHO_VARIANT)) == 0;
+            auto itc = idx->canon_to_all.find(rec.canonical_cf);
+            if (itc == idx->canon_to_all.end() || is_primary)
+                idx->canon_to_all[rec.canonical_cf] = (int32_t)ai;
+            auto its = idx->surf_to_all.find(rec.surface_cf);
+            if (its == idx->surf_to_all.end() || is_primary)
+                idx->surf_to_all[rec.surface_cf] = (int32_t)ai;
+        }
+        if ((rec.flags & (COHERE_V2_TERM_IS_ALIAS | COHERE_V2_TERM_IS_ORTHO_VARIANT)) != 0)
+            continue;
+
+        idx->exact_protected.insert(rec.canonical);
+        if ((rec.flags & COHERE_V2_TERM_IS_LOCALIZED) != 0 && is_script_compatible_rescore(rec.surface, eff_lang))
+            idx->exact_protected.insert(rec.surface);
+
+        const std::string loc_repl = resolve_repl(rec);
+        std::vector<std::string> cand_repls;
+        if (!loc_repl.empty())
+            cand_repls.push_back(loc_repl);
+        if (!rec.canonical.empty() && rec.canonical != loc_repl)
+            cand_repls.push_back(rec.canonical);
+
+        for (const auto& repl : cand_repls) {
+            if (repl.empty() || !seen_r.insert(repl).second ||
+                repl.find("<|") != std::string::npos || repl.find("|>") != std::string::npos)
+                continue;
+            if (!is_script_compatible_rescore(repl, eff_lang) || is_cjk_or_kana_string(repl))
+                continue;
+            auto cc = extract_compact_cps(repl, cf_tbl);
+            if (cc.size() < 2)
+                continue;
+
+            CompiledDeckEntry e;
+            e.repl = repl;
+            e.canonical = rec.canonical;
+            e.tier = rec.tier;
+            auto r_toks = split_ws_tokens(repl);
+            e.n_words = (int)r_toks.size();
+            e.compact_len = (int)cc.size();
+            e.ascii_mask = ascii_char_mask(cc);
+            e.sorted_cps = cc;
+            std::sort(e.sorted_cps.begin(), e.sorted_cps.end());
+            e.sorted_cps.erase(std::unique(e.sorted_cps.begin(), e.sorted_cps.end()), e.sorted_cps.end());
+            e.compact_key = compact_alnum_ascii_key(repl);
+            e.phon_key = latin_phonetic_key(repl, false);
+            e.struct_kind = cohere_v2_itn::classify_structured_term(repl, eff_lang);
+            for (const auto& wt : r_toks) {
+                const std::string nw = norm_word_alnum(wt.raw, cf_tbl);
+                if (!nw.empty())
+                    e.norm_words.push_back(nw);
+            }
+
+            switch (e.struct_kind) {
+                case cohere_v2_itn::StructuredKind::EmailUrl:
+                    e.min_span_w = 1;
+                    e.max_span_w = 14;
+                    break;
+                case cohere_v2_itn::StructuredKind::DateTime:
+                    e.min_span_w = std::max(1, e.n_words - 1);
+                    e.max_span_w = std::min(14, e.n_words + 6);
+                    break;
+                case cohere_v2_itn::StructuredKind::PlaceAddress:
+                    e.min_span_w = std::max(2, e.n_words - 1);
+                    e.max_span_w = std::min(18, e.n_words + 10);
+                    break;
+                case cohere_v2_itn::StructuredKind::DigitSequence:
+                    e.min_span_w = 1;
+                    e.max_span_w = 14;
+                    break;
+                case cohere_v2_itn::StructuredKind::NumberAmount:
+                    e.min_span_w = 1;
+                    e.max_span_w = 6;
+                    break;
+                case cohere_v2_itn::StructuredKind::AlnumCode:
+                    e.min_span_w = 1;
+                    e.max_span_w = 8;
+                    break;
+                default:
+                    e.min_span_w = std::max(1, e.n_words - 2);
+                    e.max_span_w = std::min(10, e.n_words + 2);
+                    break;
+            }
+
+            const uint32_t eid = (uint32_t)idx->entries.size();
+            if (!e.compact_key.empty())
+                idx->exact_ortho_map[e.compact_key].push_back(eid);
+            if (e.phon_key.size() >= 3)
+                idx->phonetic_map[e.phon_key].push_back(eid);
+
+            // Word anchor postings + DF
+            std::unordered_set<std::string> seen_w;
+            for (const auto& nw : e.norm_words) {
+                if (nw.size() >= 2 && seen_w.insert(nw).second) {
+                    idx->word_df[nw]++;
+                    idx->anchor_postings[nw].push_back(eid);
+                }
+            }
+            // Char bigram postings (within compact codepoints)
+            std::unordered_set<uint32_t> seen_bg;
+            for (size_t k = 0; k + 1 < cc.size(); ++k) {
+                const uint32_t bg = ((cc[k] & 0xFFFFu) << 16) | (cc[k + 1] & 0xFFFFu);
+                if (seen_bg.insert(bg).second)
+                    idx->bigram_postings[bg].push_back(eid);
+            }
+
+            switch (e.struct_kind) {
+                case cohere_v2_itn::StructuredKind::DateTime: idx->struct_datetime.push_back(eid); break;
+                case cohere_v2_itn::StructuredKind::EmailUrl: idx->struct_email_url.push_back(eid); break;
+                case cohere_v2_itn::StructuredKind::PlaceAddress: idx->struct_place_addr.push_back(eid); break;
+                case cohere_v2_itn::StructuredKind::DigitSequence: idx->struct_digits.push_back(eid); break;
+                case cohere_v2_itn::StructuredKind::NumberAmount: idx->struct_amount.push_back(eid); break;
+                case cohere_v2_itn::StructuredKind::AlnumCode: idx->struct_alnum_code.push_back(eid); break;
+                default: break;
+            }
+            idx->entries.push_back(std::move(e));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(spotter.verified_index_mu);
+        spotter.verified_index = idx;
+        spotter.verified_index_lang = eff_lang;
+    }
+    return idx;
+}
+
+// Compute span [sf, ef, t0, t1] with neighbor interpolation when interior tokens lack word timestamps
+inline void span_frames_from_aligned_range(
+    const std::vector<const WordStamp*>& aligned_w,
+    size_t i,
+    size_t j,
+    int& out_sf,
+    int& out_ef,
+    float& out_t0,
+    float& out_t1,
+    bool& has_time) {
+    std::vector<const WordStamp*> ws;
+    for (size_t k = i; k < j && k < aligned_w.size(); ++k)
+        if (aligned_w[k])
+            ws.push_back(aligned_w[k]);
+    span_frames_from_words(ws, out_sf, out_ef, out_t0, out_t1, has_time);
+    if (!has_time && !aligned_w.empty()) {
+        const WordStamp* left_w = nullptr;
+        for (size_t k = i; k > 0; --k) {
+            if (aligned_w[k - 1]) {
+                left_w = aligned_w[k - 1];
+                break;
+            }
+        }
+        const WordStamp* right_w = nullptr;
+        for (size_t k = j; k < aligned_w.size(); ++k) {
+            if (aligned_w[k]) {
+                right_w = aligned_w[k];
+                break;
+            }
+        }
+        if (left_w && right_w && right_w->t0 >= left_w->t1 - 0.1f) {
+            has_time = true;
+            out_t0 = left_w->t1;
+            out_t1 = std::max(out_t0 + 0.08f, right_w->t0);
+            out_sf = std::max(0, (int)std::floor(out_t0 / kEncoderFrameS));
+            out_ef = std::max(out_sf + 1, (int)std::ceil(out_t1 / kEncoderFrameS));
+        }
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1696,8 +2082,19 @@ float multilingual_similarity(const std::string& a, const std::string& b, const 
         return vi_s;
     }
 
-    if (!a_lat && !b_lat)
+    if (!a_lat && !b_lat) {
+        // Pure-digit / phone / formatted code comparison: compare compact alnum digits cleanly
+        std::string da, db;
+        for (char c : na)
+            if (c >= '0' && c <= '9')
+                da.push_back(c);
+        for (char c : nb)
+            if (c >= '0' && c <= '9')
+                db.push_back(c);
+        if (!da.empty() && !db.empty())
+            return levenshtein_ratio_seq(da, db);
         return levenshtein_ratio_utf8(cohere_v2_spotter_impl::casefold_utf8(na), cohere_v2_spotter_impl::casefold_utf8(nb));
+    }
 
     return latin_similarity(na, nb);
 }
@@ -1785,6 +2182,16 @@ std::string run_verified_precision_chunk(
     const auto* cf_tbl = spotter.casefold_table.empty() ? nullptr : &spotter.casefold_table;
     const std::string eff_lang = normalize_lang(language.empty() || language == "auto" ? spotter.language : language);
     const bool no_space = is_no_space_lang(eff_lang, base_text);
+    const bool is_legacy = (cfg.preset == VerifiedPreset::Legacy);
+    const bool is_balanced = (cfg.preset == VerifiedPreset::Balanced);
+    static const bool trace_verified = []() {
+        const char* e = std::getenv("CRISPASR_COHERE_V2_VERIFIED_TRACE");
+        return e && e[0] == '1';
+    }();
+
+    // Pre-compiled VerifiedIndex (built once per (spotter, eff_lang), cached thread-safely)
+    const auto vindex = get_or_build_verified_index(spotter, eff_lang, cf_tbl);
+    const auto& exact_protected = vindex->exact_protected;
 
     // Resolve display replacement for any SpotterTermRecord
     auto resolve_repl = [&](const cohere_v2_spotter_impl::SpotterTermRecord& rec) -> std::string {
@@ -1796,18 +2203,7 @@ std::string run_verified_precision_chunk(
         return rec.canonical;
     };
 
-    // Exact-case protection set: canonical + localized surfaces already verbatim in base_text
-    std::unordered_set<std::string> exact_protected;
-    exact_protected.reserve(spotter.all_terms.size());
-    for (const auto& rec : spotter.all_terms) {
-        if ((rec.flags & (COHERE_V2_TERM_IS_ALIAS | COHERE_V2_TERM_IS_ORTHO_VARIANT)) != 0)
-            continue;
-        exact_protected.insert(rec.canonical);
-        if ((rec.flags & COHERE_V2_TERM_IS_LOCALIZED) != 0 && is_script_compatible_rescore(rec.surface, eff_lang))
-            exact_protected.insert(rec.surface);
-    }
-
-    // 1. Group unrendered CTC spotted hits by resolved display spelling
+    // 1. Group unrendered CTC spotted hits by resolved display spelling (O(1) via compiled index)
     std::unordered_map<std::string, ActiveCand> active_candidates;
     std::unordered_set<std::string> spotted_canon_keys;
 
@@ -1822,22 +2218,14 @@ std::string run_verified_precision_chunk(
             const std::string sk = cohere_v2_spotter_impl::casefold_utf8(surf_str, cf_tbl);
             spotted_canon_keys.insert(ck);
 
-            // Match to SpotterTermRecord (prefer non-alias canonical)
             const cohere_v2_spotter_impl::SpotterTermRecord* matched = nullptr;
-            for (const auto& rec : spotter.all_terms) {
-                if ((rec.flags & COHERE_V2_TERM_IS_ALIAS) != 0 &&
-                    (rec.flags & COHERE_V2_TERM_IS_ORTHO_VARIANT) == 0 &&
-                    !cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(rec.canonical, rec.surface)) {
-                    continue;
-                }
-                if (rec.canonical_cf == ck || rec.surface_cf == sk) {
-                    if ((rec.flags & (COHERE_V2_TERM_IS_ALIAS | COHERE_V2_TERM_IS_ORTHO_VARIANT)) == 0) {
-                        matched = &rec;
-                        break;
-                    }
-                    if (!matched)
-                        matched = &rec;
-                }
+            auto itc = vindex->canon_to_all.find(ck);
+            if (itc != vindex->canon_to_all.end()) {
+                matched = &spotter.all_terms[(size_t)itc->second];
+            } else {
+                auto its = vindex->surf_to_all.find(sk);
+                if (its != vindex->surf_to_all.end())
+                    matched = &spotter.all_terms[(size_t)its->second];
             }
             if (!matched)
                 continue;
@@ -1941,69 +2329,100 @@ std::string run_verified_precision_chunk(
         }
     }
 
-    // 2b. Channel C (spaced languages): fast text-side orthographic + high-sim phonetic retrieval
+    // 2b. Channel C (spaced languages): pre-compiled multi-token orthographic + phonetic + structured ITN retrieval
     std::vector<VerifiedProposal> proposals;
     if (!no_space && cfg.allow_text_phonetic_retrieval) {
         auto raw_toks = split_ws_tokens(base_text);
         auto aligned_w = align_tokens_to_words(raw_toks, base_words, cf_tbl);
         const size_t n_tok = raw_toks.size();
+        const auto& entries = vindex->entries;
+        const size_t n_entries = entries.size();
 
-        struct DeckItem {
-            std::string repl;
-            std::string canonical;
-            int32_t tier;
-            int n_words;
-            int compact_len;
-            std::unordered_set<uint32_t> chars;
-        };
-        std::vector<DeckItem> entries;
-        std::unordered_set<std::string> seen_r;
-        auto compact_cps = [&](const std::string& s) {
-            std::vector<uint32_t> r;
-            const std::string cf = cohere_v2_spotter_impl::casefold_utf8(s, cf_tbl);
-            size_t i = 0;
-            while (i < cf.size()) {
-                const uint32_t cp = core_unicode::utf8_next(cf.data(), cf.size(), i);
-                const auto cat = core_unicode::category(cp);
-                if (core_unicode::is_letter(cat) || cat == core_unicode::CAT_N)
-                    r.push_back(cp);
+        // Precompute per-token normalized forms & O(1) prefix clue flags for 1..14 token structured scanning
+        std::vector<std::string> tok_norm(n_tok);
+        std::vector<std::string> tok_low(n_tok);
+        std::vector<uint8_t> tok_is_dt_clue(n_tok, 0);
+        std::vector<uint8_t> tok_is_em_clue(n_tok, 0);
+        std::vector<uint8_t> tok_is_pa_clue(n_tok, 0);
+        std::vector<uint8_t> tok_is_dig_clue(n_tok, 0);
+        std::vector<uint8_t> tok_is_amt_clue(n_tok, 0);
+        for (size_t k = 0; k < n_tok; ++k) {
+            tok_norm[k] = norm_word_alnum(raw_toks[k].raw, cf_tbl);
+            tok_low[k] = cohere_v2_itn::detail::to_lower_ascii(raw_toks[k].raw);
+            const std::string& tl = tok_low[k];
+            const std::string cl = cohere_v2_itn::detail::strip_edge_punct(tl);
+            int dummy_m = 0;
+            if (cohere_v2_itn::detail::month_map().count(cl) || cohere_v2_itn::detail::weekday_map().count(cl) ||
+                cohere_v2_itn::detail::parse_meridiem(tl, dummy_m) || tl.find(':') != std::string::npos ||
+                tl.find('/') != std::string::npos) {
+                tok_is_dt_clue[k] = 1;
             }
-            return r;
-        };
-        for (const auto& rec : spotter.all_terms) {
-            if ((rec.flags & (COHERE_V2_TERM_IS_ALIAS | COHERE_V2_TERM_IS_ORTHO_VARIANT)) != 0)
-                continue;
-            const std::string loc_repl = resolve_repl(rec);
-            std::vector<std::string> cand_repls;
-            if (!loc_repl.empty())
-                cand_repls.push_back(loc_repl);
-            if (!rec.canonical.empty() && rec.canonical != loc_repl)
-                cand_repls.push_back(rec.canonical);
-            for (const auto& repl : cand_repls) {
-                if (repl.empty() || !seen_r.insert(repl).second ||
-                    repl.find("<|") != std::string::npos || repl.find("|>") != std::string::npos)
-                    continue;
-                if (!is_script_compatible_rescore(repl, eff_lang) || is_cjk_or_kana_string(repl))
-                    continue;
-                auto cc = compact_cps(repl);
-                if (cc.size() < 2)
-                    continue;
-                std::unordered_set<uint32_t> cs(cc.begin(), cc.end());
-                entries.push_back({repl, rec.canonical, rec.tier, (int)split_ws_tokens(repl).size(), (int)cc.size(), std::move(cs)});
-                if (entries.size() >= 1500)
-                    break;
+            if (tl.find('@') != std::string::npos || cl == "at" || cl == "dot" || cl == "underscore" ||
+                (cl.find('.') != std::string::npos && cl.size() >= 4)) {
+                tok_is_em_clue[k] = 1;
             }
-            if (entries.size() >= 1500)
-                break;
+            if (cohere_v2_itn::detail::us_state_name_to_abbrev().count(cl) ||
+                cohere_v2_itn::detail::street_full_to_canon().count(cl) ||
+                (cl.size() == 2 && cohere_v2_itn::detail::us_state_abbrev_to_name().count(
+                                       cohere_v2_itn::detail::to_upper_ascii(cl))) ||
+                (cl == "new" || cl == "north" || cl == "south" || cl == "west" || cl == "rhode")) {
+                tok_is_pa_clue[k] = 1;
+            }
+            int dv = 0;
+            bool dord = false;
+            bool has_digit_c = false;
+            for (char c : cl)
+                if (c >= '0' && c <= '9')
+                    has_digit_c = true;
+            if (has_digit_c || cohere_v2_itn::detail::parse_small_number_word(cl, dv, dord, true))
+                tok_is_dig_clue[k] = 1;
+            if (tl.find('$') != std::string::npos || cl == "cent" || cl == "cents" || cl == "dollar" ||
+                cl == "dollars" || cl == "ms" || cl == "millisecond" || cl == "milliseconds" ||
+                cl == "gb" || cl == "gigabyte" || cl == "gigabytes" || cl == "mb" || cl == "megabyte" ||
+                cl == "megabytes" || cl == "psi" || cl == "units" || cl == "percent" || tl.find('%') != std::string::npos) {
+                tok_is_amt_clue[k] = 1;
+            }
         }
 
+        const bool has_any_struct = !is_legacy &&
+            (!vindex->struct_datetime.empty() || !vindex->struct_email_url.empty() ||
+             !vindex->struct_place_addr.empty() || !vindex->struct_digits.empty() ||
+             !vindex->struct_amount.empty() || !vindex->struct_alnum_code.empty());
+        const size_t max_struct_w = has_any_struct ? 18 : 4;
+        const size_t max_lex_w = is_legacy ? 4 : 5;
+
+        std::vector<uint32_t> seen_gen(n_entries, 0);
+        uint32_t cur_gen = 0;
+        std::vector<uint32_t> cand_eids;
+        cand_eids.reserve(128);
+
         for (size_t i = 0; i < n_tok; ++i) {
-            const size_t max_j = std::min(n_tok, i + 4);
+            const size_t max_j = std::min(n_tok, i + std::max(max_lex_w, max_struct_w));
+            bool has_dt = false, has_em = false, has_pa = false, has_amt = false;
+            bool all_dig = true;
             for (size_t j = i + 1; j <= max_j; ++j) {
+                const size_t n_span_w = j - i;
+                has_dt = has_dt || (tok_is_dt_clue[j - 1] != 0);
+                has_em = has_em || (tok_is_em_clue[j - 1] != 0);
+                has_pa = has_pa || (tok_is_pa_clue[j - 1] != 0);
+                has_amt = has_amt || (tok_is_amt_clue[j - 1] != 0);
+                all_dig = all_dig && (tok_is_dig_clue[j - 1] != 0 || tok_low[j - 1] == "dash" || tok_low[j - 1] == "hyphen");
+
+                const bool want_lex = (n_span_w <= max_lex_w);
+                const bool want_struct = has_any_struct && (
+                    (has_dt && !vindex->struct_datetime.empty()) ||
+                    (has_em && !vindex->struct_email_url.empty()) ||
+                    (has_pa && n_span_w >= 2 && !vindex->struct_place_addr.empty()) ||
+                    (all_dig && !vindex->struct_digits.empty()) ||
+                    (has_amt && n_span_w <= 6 && !vindex->struct_amount.empty()) ||
+                    (n_span_w <= 6 && !vindex->struct_alnum_code.empty()));
+                if (!want_lex && !want_struct)
+                    continue;
+
                 const std::string raw_span = base_text.substr(raw_toks[i].b0, raw_toks[j - 1].b1 - raw_toks[i].b0);
                 size_t s_byte = 0, e_byte = 0;
                 std::string core;
-                strip_span_punctuation(raw_span, raw_toks[i].b0, s_byte, e_byte, core);
+                strip_span_punctuation(raw_span, raw_toks[i].b0, s_byte, e_byte, core, &base_text);
                 if (core.empty() || exact_protected.count(core) > 0)
                     continue;
                 std::string c_stem, c_suffix;
@@ -2012,50 +2431,226 @@ std::string run_verified_precision_chunk(
                     continue;
                 if (is_common_stopword(c_stem, eff_lang))
                     continue;
-                const auto c_cc = compact_cps(c_stem);
-                const int c_len = (int)c_cc.size();
-                if (c_len < 2)
-                    continue;
-                std::unordered_set<uint32_t> c_chars(c_cc.begin(), c_cc.end());
-                const int n_span_w = (int)(j - i);
 
-                std::vector<const WordStamp*> w_slice;
-                for (size_t k = i; k < j; ++k)
-                    if (aligned_w[k])
-                        w_slice.push_back(aligned_w[k]);
                 int sf = -1, ef = -1;
                 float t0 = 0.0f, t1 = 0.0f;
                 bool has_time = false;
-                span_frames_from_words(w_slice, sf, ef, t0, t1, has_time);
+                bool time_computed = false;
+                auto ensure_time = [&]() {
+                    if (!time_computed) {
+                        span_frames_from_aligned_range(aligned_w, i, j, sf, ef, t0, t1, has_time);
+                        time_computed = true;
+                    }
+                };
 
-                bool found_best = false;
-                float best_sim = -1.0f;
-                bool best_ortho = false;
-                const DeckItem* best_item = nullptr;
-                std::string best_repl_suf;
+                // --- Structured ITN / Anchored Structured Retrieval (1..14 tokens) ---
+                if (want_struct) {
+                    const bool edge_stop_l = (n_span_w >= 2 && is_common_stopword(tok_norm[i], eff_lang) &&
+                                              tok_low[i] != "i" && tok_low[i] != "a" && tok_low[i] != "d");
+                    const bool edge_stop_r = (n_span_w >= 2 && is_common_stopword(tok_norm[j - 1], eff_lang) &&
+                                              tok_low[j - 1] != "am" && tok_low[j - 1] != "pm" &&
+                                              tok_low[j - 1] != "in" && tok_low[j - 1] != "or" &&
+                                              tok_low[j - 1] != "me" && tok_low[j - 1] != "ok");
+                    auto try_struct_list = [&](const std::vector<uint32_t>& eids) {
+                        for (uint32_t eid : eids) {
+                            const auto& di = entries[eid];
+                            if ((int)n_span_w < di.min_span_w || (int)n_span_w > di.max_span_w)
+                                continue;
+                            if (core == di.repl || creates_dup_neighbor(base_text, s_byte, e_byte, di.repl))
+                                continue;
+                            if (di.struct_kind != cohere_v2_itn::StructuredKind::EmailUrl &&
+                                di.struct_kind != cohere_v2_itn::StructuredKind::AlnumCode &&
+                                (edge_stop_l || edge_stop_r))
+                                continue;
+                            const auto sm = cohere_v2_itn::match_structured_span(core, di.repl, eff_lang);
+                            if (sm.exact_equivalent) {
+                                ensure_time();
+                                proposals.push_back({s_byte, e_byte, core, di.repl, di.canonical, di.tier,
+                                                     1.0f, sf, ef, false, false, false, false, -1e9f, false,
+                                                     true, false, sm.matched_anchors});
+                            } else if (sm.anchored_match) {
+                                const float s_sim = multilingual_similarity(sm.norm_base, sm.norm_cand, eff_lang);
+                                const float min_st_sim = (sm.matched_anchors >= 2) ? 0.65f : 0.72f;
+                                if (s_sim >= min_st_sim) {
+                                    ensure_time();
+                                    proposals.push_back({s_byte, e_byte, core, di.repl, di.canonical, di.tier,
+                                                         s_sim, sf, ef, false, false, false, false, -1e9f, false,
+                                                         false, true, sm.matched_anchors});
+                                    auto& ac = active_candidates[di.repl];
+                                    if (ac.repl.empty()) {
+                                        ac.repl = di.repl;
+                                        ac.canonical = di.canonical;
+                                        ac.tier = di.tier;
+                                    }
+                                    if (has_time) {
+                                        ac.hits.push_back({di.canonical, di.repl, di.tier,
+                                                           sf >= 0 ? sf : (int)(t0 / kEncoderFrameS),
+                                                           ef >= 0 ? ef : std::max((int)(t0 / kEncoderFrameS) + 1, (int)(t1 / kEncoderFrameS) + 1),
+                                                           t0, t1, -100.0f + s_sim});
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if (has_dt && !vindex->struct_datetime.empty())
+                        try_struct_list(vindex->struct_datetime);
+                    if (has_em && !vindex->struct_email_url.empty())
+                        try_struct_list(vindex->struct_email_url);
+                    if (has_pa && n_span_w >= 2 && !vindex->struct_place_addr.empty())
+                        try_struct_list(vindex->struct_place_addr);
+                    if (all_dig && !vindex->struct_digits.empty())
+                        try_struct_list(vindex->struct_digits);
+                    if (has_amt && n_span_w <= 6 && !vindex->struct_amount.empty())
+                        try_struct_list(vindex->struct_amount);
+                    if (n_span_w <= 6 && !vindex->struct_alnum_code.empty())
+                        try_struct_list(vindex->struct_alnum_code);
+                }
 
-                for (const auto& di : entries) {
-                    if (std::abs(n_span_w - di.n_words) > 2)
+                if (!want_lex)
+                    continue;
+
+                const auto c_cc = extract_compact_cps(c_stem, cf_tbl);
+                const int c_len = (int)c_cc.size();
+                if (c_len < 2)
+                    continue;
+                const uint64_t c_mask = ascii_char_mask(c_cc);
+                std::vector<uint32_t> c_sorted = c_cc;
+                std::sort(c_sorted.begin(), c_sorted.end());
+                c_sorted.erase(std::unique(c_sorted.begin(), c_sorted.end()), c_sorted.end());
+
+                // Build bounded candidate set via pre-compiled inverted index (no 1,500 cap!)
+                cand_eids.clear();
+                ++cur_gen;
+                if (cur_gen == 0) {
+                    std::fill(seen_gen.begin(), seen_gen.end(), 0);
+                    cur_gen = 1;
+                }
+                auto add_cand = [&](uint32_t eid) {
+                    if (eid < n_entries && seen_gen[eid] != cur_gen) {
+                        seen_gen[eid] = cur_gen;
+                        cand_eids.push_back(eid);
+                    }
+                };
+
+                if (n_entries <= 192) {
+                    for (uint32_t eid = 0; eid < (uint32_t)n_entries; ++eid)
+                        cand_eids.push_back(eid);
+                } else {
+                    const std::string c_ck = compact_alnum_ascii_key(c_stem);
+                    auto ito = vindex->exact_ortho_map.find(c_ck);
+                    if (ito != vindex->exact_ortho_map.end())
+                        for (uint32_t eid : ito->second) add_cand(eid);
+                    if (!c_suffix.empty()) {
+                        const std::string f_ck = compact_alnum_ascii_key(core);
+                        auto ito2 = vindex->exact_ortho_map.find(f_ck);
+                        if (ito2 != vindex->exact_ortho_map.end())
+                            for (uint32_t eid : ito2->second) add_cand(eid);
+                    }
+                    const std::string c_pk = latin_phonetic_key(c_stem, false);
+                    auto itp = vindex->phonetic_map.find(c_pk);
+                    if (itp != vindex->phonetic_map.end())
+                        for (uint32_t eid : itp->second) add_cand(eid);
+                    for (size_t k = i; k < j; ++k) {
+                        if (tok_norm[k].size() >= 2 && !is_common_stopword(tok_norm[k], eff_lang)) {
+                            auto ita = vindex->anchor_postings.find(tok_norm[k]);
+                            if (ita != vindex->anchor_postings.end() && ita->second.size() <= 128)
+                                for (uint32_t eid : ita->second) add_cand(eid);
+                        }
+                    }
+                    // Pick up to 4 rarest char bigrams from c_cc for fuzzy single-word & OOV recall
+                    std::vector<std::pair<size_t, uint32_t>> bgs;
+                    for (size_t k = 0; k + 1 < c_cc.size(); ++k) {
+                        const uint32_t bg = ((c_cc[k] & 0xFFFFu) << 16) | (c_cc[k + 1] & 0xFFFFu);
+                        auto itb = vindex->bigram_postings.find(bg);
+                        if (itb != vindex->bigram_postings.end() && itb->second.size() <= 450)
+                            bgs.push_back({itb->second.size(), bg});
+                    }
+                    std::sort(bgs.begin(), bgs.end());
+                    const size_t n_bg_probe = std::min<size_t>(bgs.size(), 4);
+                    for (size_t b = 0; b < n_bg_probe && cand_eids.size() < 256; ++b) {
+                        const auto& post = vindex->bigram_postings.at(bgs[b].second);
+                        for (uint32_t eid : post) {
+                            add_cand(eid);
+                            if (cand_eids.size() >= 256)
+                                break;
+                        }
+                    }
+                }
+
+                std::vector<std::string> span_nwords;
+                if (n_span_w >= 2) {
+                    span_nwords.reserve(n_span_w);
+                    for (size_t k = i; k < j; ++k)
+                        if (!tok_norm[k].empty())
+                            span_nwords.push_back(tok_norm[k]);
+                }
+
+                // Track best exact_ortho AND best non-ortho phonetic match separately so a
+                // non-distinctive exact_ortho ("brand"->"Brand") never suppresses a phonetic match ("brand"->"Brent")!
+                struct SpanWinner {
+                    bool found = false;
+                    float sim = -1.0f;
+                    bool exact_ortho = false;
+                    int anchors = 0;
+                    const CompiledDeckEntry* item = nullptr;
+                    std::string repl_suf;
+                };
+                SpanWinner best_ortho_w, best_phon_w;
+
+                for (uint32_t eid : cand_eids) {
+                    const auto& di = entries[eid];
+                    if (std::abs((int)n_span_w - di.n_words) > 2)
                         continue;
-                    if (n_span_w > di.n_words + 1 && di.n_words > 1)
+                    if ((int)n_span_w > di.n_words + 1 && di.n_words > 1)
                         continue;
                     if (c_len < (int)(di.compact_len * 0.52f) || c_len > (int)(di.compact_len * 1.90f) + 1)
                         continue;
-                    int ov = 0;
+
+                    // Fast overlap check
                     const int need_ov = std::min({2, di.compact_len, c_len});
-                    for (uint32_t cp : c_chars) {
-                        if (di.chars.count(cp) > 0 && ++ov >= need_ov)
-                            break;
+                    if (c_mask != 0 && di.ascii_mask != 0) {
+                        uint64_t common_m = c_mask & di.ascii_mask;
+                        int pop = 0;
+                        while (common_m && pop < need_ov) {
+                            common_m &= (common_m - 1);
+                            ++pop;
+                        }
+                        if (pop < need_ov && c_sorted.size() == (size_t)c_len) {
+                            // Only skip if all chars are ASCII (non-ASCII checked below)
+                            bool all_asc = true;
+                            for (uint32_t cp : c_sorted)
+                                if (cp >= 0x80) { all_asc = false; break; }
+                            if (all_asc)
+                                continue;
+                        }
+                    }
+                    int ov = 0;
+                    size_t pa = 0, pb = 0;
+                    while (pa < c_sorted.size() && pb < di.sorted_cps.size() && ov < need_ov) {
+                        if (c_sorted[pa] == di.sorted_cps[pb]) { ++ov; ++pa; ++pb; }
+                        else if (c_sorted[pa] < di.sorted_cps[pb]) ++pa;
+                        else ++pb;
                     }
                     if (ov < need_ov)
                         continue;
 
+                    const bool amp_equiv =
+                        !is_legacy && di.repl.find('&') != std::string::npos &&
+                        cohere_v2_itn::match_structured_span(core, di.repl, eff_lang).exact_equivalent;
+                    if (amp_equiv && !creates_dup_neighbor(base_text, s_byte, e_byte, di.repl)) {
+                        ensure_time();
+                        proposals.push_back({s_byte, e_byte, core, di.repl, di.canonical, di.tier,
+                                             1.0f, sf, ef, false, false, true, false, -1e9f, false,
+                                             true, false, std::max(2, di.n_words - 1)});
+                        continue;
+                    }
                     const bool ortho_full = cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(di.repl, core);
                     const bool ortho_stem = cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(di.repl, c_stem);
                     const bool exact_ortho = ortho_full || ortho_stem;
                     bool use_suffix = !c_suffix.empty() && !ortho_full;
                     float sim = 0.0f;
                     std::string repl_suf;
+                    int anchors = 0;
 
                     if (exact_ortho) {
                         const bool ends_suf = !c_suffix.empty() && di.repl.size() >= c_suffix.size() &&
@@ -2078,9 +2673,9 @@ std::string run_verified_precision_chunk(
                             sim = sim_stem;
                             match_txt = c_stem;
                         }
-                        if (sim < cfg.text_phonetic_min_sim)
+                        const float min_c_sim = is_legacy ? cfg.text_phonetic_min_sim : 0.70f;
+                        if (sim < min_c_sim)
                             continue;
-                        // Minimal-span dominance guard
                         if (n_span_w >= 2) {
                             auto parts = split_ws_tokens(match_txt);
                             if (parts.size() >= 2) {
@@ -2096,6 +2691,7 @@ std::string run_verified_precision_chunk(
                                 if (sub_best >= sim - min_gain)
                                     continue;
                             }
+                            anchors = count_shared_exact_words(span_nwords, di.norm_words, eff_lang, &vindex->word_df);
                         }
                         const bool ends_suf = !c_suffix.empty() && di.repl.size() >= c_suffix.size() &&
                                               di.repl.compare(di.repl.size() - c_suffix.size(), c_suffix.size(), c_suffix) == 0;
@@ -2104,35 +2700,46 @@ std::string run_verified_precision_chunk(
                             continue;
                     }
 
-                    if (!found_best || (exact_ortho && !best_ortho) || (exact_ortho == best_ortho && sim > best_sim)) {
-                        found_best = true;
-                        best_sim = sim;
-                        best_ortho = exact_ortho;
-                        best_item = &di;
-                        best_repl_suf = std::move(repl_suf);
+                    SpanWinner& slot = exact_ortho ? best_ortho_w : best_phon_w;
+                    if (!slot.found || sim > slot.sim) {
+                        slot.found = true;
+                        slot.sim = sim;
+                        slot.exact_ortho = exact_ortho;
+                        slot.anchors = anchors;
+                        slot.item = &di;
+                        slot.repl_suf = std::move(repl_suf);
                     }
                 }
 
-                if (!found_best || !best_item)
-                    continue;
-
-                proposals.push_back({s_byte, e_byte, core, best_repl_suf, best_item->canonical, best_item->tier,
-                                     best_sim, sf, ef, false, false, best_ortho, false, -1e9f, false});
-
-                // Attach synthetic time-bounded hit for distinctive ortho or phonetic matches
-                if (!best_ortho || is_distinctive_orthography(core, best_repl_suf)) {
-                    auto& ac = active_candidates[best_item->repl];
-                    if (ac.repl.empty()) {
-                        ac.repl = best_item->repl;
-                        ac.canonical = best_item->canonical;
-                        ac.tier = best_item->tier;
+                auto emit_winner = [&](const SpanWinner& w, bool allow_prompt_syn) {
+                    if (!w.found || !w.item)
+                        return;
+                    ensure_time();
+                    proposals.push_back({s_byte, e_byte, core, w.repl_suf, w.item->canonical, w.item->tier,
+                                         w.sim, sf, ef, false, false, w.exact_ortho, false, -1e9f, false,
+                                         false, false, w.anchors});
+                    if (allow_prompt_syn) {
+                        auto& ac = active_candidates[w.item->repl];
+                        if (ac.repl.empty()) {
+                            ac.repl = w.item->repl;
+                            ac.canonical = w.item->canonical;
+                            ac.tier = w.item->tier;
+                        }
+                        if (has_time) {
+                            ac.hits.push_back({w.item->canonical, w.item->repl, w.item->tier,
+                                               sf >= 0 ? sf : (int)(t0 / kEncoderFrameS),
+                                               ef >= 0 ? ef : std::max((int)(t0 / kEncoderFrameS) + 1, (int)(t1 / kEncoderFrameS) + 1),
+                                               t0, t1, -100.0f + w.sim});
+                        }
                     }
-                    if (has_time) {
-                        ac.hits.push_back({best_item->canonical, best_item->repl, best_item->tier,
-                                           sf >= 0 ? sf : (int)(t0 / kEncoderFrameS),
-                                           ef >= 0 ? ef : std::max((int)(t0 / kEncoderFrameS) + 1, (int)(t1 / kEncoderFrameS) + 1),
-                                           t0, t1, -100.0f + best_sim});
-                    }
+                };
+                if (best_ortho_w.found) {
+                    // In vp5, pure exact_ortho resolves deterministically without needing a full prompted decode!
+                    const bool syn_o = is_legacy && is_distinctive_orthography(core, best_ortho_w.repl_suf);
+                    emit_winner(best_ortho_w, syn_o);
+                }
+                if (best_phon_w.found && (!is_legacy || !best_ortho_w.found)) {
+                    emit_winner(best_phon_w, true);
                 }
             }
         }
@@ -2200,7 +2807,9 @@ std::string run_verified_precision_chunk(
     }
 
     // Extract authorized local edits from prompted decode P
+    bool ran_prompted_decode = false;
     if (!prompt_str.empty() && cb.run_prompted_decode) {
+        ran_prompted_decode = true;
         const std::string prop_text = cb.run_prompted_decode(prompt_str);
         if (!prop_text.empty() && collapse_spaces(prop_text) != collapse_spaces(base_text)) {
             std::unordered_map<std::string, const ActiveCand*> pmap_cf;
@@ -2377,22 +2986,101 @@ std::string run_verified_precision_chunk(
                             if (ops[k].h >= 0) pi.push_back(ops[k].h);
                         }
                         idx = end_i;
-                        if (bi.empty() || pi.empty() || bi.size() > 6 || pi.size() > 6)
+                        const size_t max_hunk = is_legacy ? 6 : 16;
+                        if (bi.empty() || pi.empty() || bi.size() > max_hunk || pi.size() > max_hunk)
                             continue;
 
-                        const std::string b_raw = base_text.substr(b_toks[(size_t)bi.front()].b0,
-                                                                   b_toks[(size_t)bi.back()].b1 - b_toks[(size_t)bi.front()].b0);
-                        const std::string p_raw = prop_text.substr(p_toks[(size_t)pi.front()].b0,
-                                                                   p_toks[(size_t)pi.back()].b1 - p_toks[(size_t)pi.front()].b0);
-                        size_t s_byte = 0, e_byte = 0, ps = 0, pe = 0;
+                        int b_lo = bi.front(), b_hi = bi.back();
+                        int p_lo = pi.front(), p_hi = pi.back();
+
+                        auto make_cores = [&](int bl, int bh, int pl, int ph, size_t& sb, size_t& eb,
+                                              std::string& bc, std::string& pc) {
+                            const std::string br = base_text.substr(b_toks[(size_t)bl].b0,
+                                                                    b_toks[(size_t)bh].b1 - b_toks[(size_t)bl].b0);
+                            const std::string pr = prop_text.substr(p_toks[(size_t)pl].b0,
+                                                                    p_toks[(size_t)ph].b1 - p_toks[(size_t)pl].b0);
+                            size_t ps_t = 0, pe_t = 0;
+                            strip_span_punctuation(br, b_toks[(size_t)bl].b0, sb, eb, bc, &base_text);
+                            strip_span_punctuation(pr, p_toks[(size_t)pl].b0, ps_t, pe_t, pc, &prop_text);
+                        };
+
+                        size_t s_byte = 0, e_byte = 0;
                         std::string b_core, p_core;
-                        strip_span_punctuation(b_raw, b_toks[(size_t)bi.front()].b0, s_byte, e_byte, b_core);
-                        strip_span_punctuation(p_raw, p_toks[(size_t)pi.front()].b0, ps, pe, p_core);
+                        make_cores(b_lo, b_hi, p_lo, p_hi, s_byte, e_byte, b_core, p_core);
                         if (b_core.empty() || p_core.empty() || b_core == p_core)
                             continue;
 
                         std::string suf;
                         const ActiveCand* mc = match_cand(p_core, suf);
+
+                        // Multi-word spaced hunk expansion (fixes Channel A dropping partial-match multi-word
+                        // prompted fixes like "Orion Shildneck"->"Orion Schildknecht", "Anovis Bio"->"Annovis Bio",
+                        // "Emmanuel Fry"->"Emmanuel Frye", "November 3rd at 3 p.m."->"November 3 at 3 PM"!)
+                        if (!mc && !is_legacy) {
+                            // Map each op index around [hunk_start..end_i) to expand symmetrically across op_exact_eq neighbors
+                            const size_t h_start = idx - (end_i - (end_i - (bi.empty() ? 0 : 1)));
+                            (void)h_start;
+                            const int n_bt = (int)b_toks.size();
+                            const int n_pt = (int)p_toks.size();
+                            for (const auto* ac : prompted_cands) {
+                                const int r_w = (int)split_ws_tokens(ac->repl).size();
+                                if (r_w < 2 || r_w > 16)
+                                    continue;
+                                const int cur_pw = p_hi - p_lo + 1;
+                                if (cur_pw >= r_w)
+                                    continue;
+                                // Try all contiguous r_w-token windows in prop_text that contain [p_lo..p_hi]
+                                const int min_pl = std::max(0, p_hi - r_w + 1);
+                                const int max_pl = std::min(p_lo, n_pt - r_w);
+                                bool expanded_ok = false;
+                                for (int cand_pl = min_pl; cand_pl <= max_pl; ++cand_pl) {
+                                    const int cand_ph = cand_pl + r_w - 1;
+                                    const int add_l = p_lo - cand_pl;
+                                    const int add_r = cand_ph - p_hi;
+                                    const int cand_bl = b_lo - add_l;
+                                    const int cand_bh = b_hi + add_r;
+                                    if (cand_bl < 0 || cand_bh >= n_bt)
+                                        continue;
+                                    // Verify every added neighbor token actually matches between base_text and prop_text
+                                    bool eq_ok = true;
+                                    for (int dl = 1; dl <= add_l; ++dl) {
+                                        if (b_norm[(size_t)(b_lo - dl)] != p_norm[(size_t)(p_lo - dl)]) {
+                                            eq_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    for (int dr = 1; eq_ok && dr <= add_r; ++dr) {
+                                        if (b_norm[(size_t)(b_hi + dr)] != p_norm[(size_t)(p_hi + dr)]) {
+                                            eq_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!eq_ok)
+                                        continue;
+                                    size_t eb_s = 0, eb_e = 0;
+                                    std::string eb_c, ep_c;
+                                    make_cores(cand_bl, cand_bh, cand_pl, cand_ph, eb_s, eb_e, eb_c, ep_c);
+                                    std::string e_suf;
+                                    const ActiveCand* emc = match_cand(ep_c, e_suf);
+                                    if (emc == ac && !eb_c.empty() && eb_c != ep_c) {
+                                        b_lo = cand_bl;
+                                        b_hi = cand_bh;
+                                        p_lo = cand_pl;
+                                        p_hi = cand_ph;
+                                        s_byte = eb_s;
+                                        e_byte = eb_e;
+                                        b_core = std::move(eb_c);
+                                        p_core = std::move(ep_c);
+                                        suf = std::move(e_suf);
+                                        mc = emc;
+                                        expanded_ok = true;
+                                        break;
+                                    }
+                                }
+                                if (expanded_ok)
+                                    break;
+                            }
+                        }
                         if (!mc)
                             continue;
                         const std::string repl = mc->repl + suf;
@@ -2407,14 +3095,10 @@ std::string run_verified_precision_chunk(
                         if (creates_dup_neighbor(base_text, s_byte, e_byte, repl))
                             continue;
 
-                        std::vector<const WordStamp*> w_slice;
-                        for (int k : bi)
-                            if (aligned_w[(size_t)k])
-                                w_slice.push_back(aligned_w[(size_t)k]);
                         int sf = -1, ef = -1;
                         float t0 = 0.0f, t1 = 0.0f;
                         bool has_time = false;
-                        span_frames_from_words(w_slice, sf, ef, t0, t1, has_time);
+                        span_frames_from_aligned_range(aligned_w, (size_t)b_lo, (size_t)(b_hi + 1), sf, ef, t0, t1, has_time);
                         const HitInfo* bh = span_overlaps_hit(has_time, t0, t1, mc->hits, cfg.time_overlap_pad_s);
                         if (!mc->hits.empty() && !bh)
                             continue;
@@ -2422,15 +3106,38 @@ std::string run_verified_precision_chunk(
                             sf = bh->start_frame;
                             ef = bh->end_frame;
                         }
-                        const float sim = std::max(
+                        float sim = std::max(
                             multilingual_similarity(b_stem, mc->repl, eff_lang),
                             multilingual_similarity(b_core, mc->repl, eff_lang));
+                        bool is_equiv = false;
+                        bool is_anch_s = false;
+                        int n_anch = 0;
+                        if (!is_legacy) {
+                            const auto sm = cohere_v2_itn::match_structured_span(b_core, repl, eff_lang);
+                            if (sm.exact_equivalent) {
+                                is_equiv = true;
+                                sim = 1.0f;
+                                n_anch = sm.matched_anchors;
+                            } else if (sm.anchored_match) {
+                                is_anch_s = true;
+                                sim = std::max(sim, multilingual_similarity(sm.norm_base, sm.norm_cand, eff_lang));
+                                n_anch = sm.matched_anchors;
+                            } else if (b_hi > b_lo) {
+                                std::vector<std::string> bw_v, rw_v;
+                                for (int k = b_lo; k <= b_hi; ++k)
+                                    bw_v.push_back(norm_word_alnum(b_toks[(size_t)k].raw, cf_tbl));
+                                for (const auto& wt : split_ws_tokens(mc->repl))
+                                    rw_v.push_back(norm_word_alnum(wt.raw, cf_tbl));
+                                n_anch = count_shared_exact_words(bw_v, rw_v, eff_lang, &vindex->word_df);
+                            }
+                        }
                         const bool real_ctc = bh != nullptr && bh->combined_score > -50.0f;
                         proposals.push_back({s_byte, e_byte, b_core, repl, mc->canonical, mc->tier, sim, sf, ef,
                                              true, real_ctc,
                                              cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(mc->repl, b_stem) ||
                                                  cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(mc->repl, b_core),
-                                             false, real_ctc ? bh->combined_score : -1e9f, real_ctc});
+                                             false, real_ctc ? bh->combined_score : -1e9f, real_ctc,
+                                             is_equiv, is_anch_s, n_anch});
                     }
                 }
             }
@@ -2558,24 +3265,24 @@ std::string run_verified_precision_chunk(
             if (ac.hits.empty())
                 continue;
             const size_t r_words = split_ws_tokens(ac.repl).size();
+            const bool is_struct_ac = !is_legacy && (cohere_v2_itn::classify_structured_term(ac.repl, eff_lang) !=
+                                                     cohere_v2_itn::StructuredKind::None);
+            const size_t span_cap = is_struct_ac ? std::min<size_t>(18, std::max<size_t>(8, r_words + 9))
+                                                 : std::max<size_t>(4, r_words + 2);
             for (size_t i = 0; i < n_tok; ++i) {
-                const size_t max_j = std::min(n_tok, i + std::max<size_t>(4, r_words + 2));
+                const size_t max_j = std::min(n_tok, i + span_cap);
                 for (size_t j = i + 1; j <= max_j; ++j) {
-                    std::vector<const WordStamp*> w_slice;
-                    for (size_t k = i; k < j; ++k)
-                        if (aligned_w[k])
-                            w_slice.push_back(aligned_w[k]);
                     int sf = -1, ef = -1;
                     float t0 = 0.0f, t1 = 0.0f;
                     bool has_time = false;
-                    span_frames_from_words(w_slice, sf, ef, t0, t1, has_time);
+                    span_frames_from_aligned_range(aligned_w, i, j, sf, ef, t0, t1, has_time);
                     const HitInfo* bh = span_overlaps_hit(has_time, t0, t1, ac.hits, cfg.time_overlap_pad_s);
                     if (!bh)
                         continue;
                     const std::string raw_span = base_text.substr(raw_toks[i].b0, raw_toks[j - 1].b1 - raw_toks[i].b0);
                     size_t s_byte = 0, e_byte = 0;
                     std::string core;
-                    strip_span_punctuation(raw_span, raw_toks[i].b0, s_byte, e_byte, core);
+                    strip_span_punctuation(raw_span, raw_toks[i].b0, s_byte, e_byte, core, &base_text);
                     if (core.empty() || core == ac.repl)
                         continue;
                     std::string c_stem, c_suffix;
@@ -2584,6 +3291,26 @@ std::string run_verified_precision_chunk(
                         continue;
                     if (is_common_stopword(c_stem, eff_lang))
                         continue;
+                    if (is_struct_ac && !creates_dup_neighbor(base_text, s_byte, e_byte, ac.repl)) {
+                        const auto sm = cohere_v2_itn::match_structured_span(core, ac.repl, eff_lang);
+                        if (sm.exact_equivalent || sm.anchored_match) {
+                            const float s_sim = sm.exact_equivalent
+                                                    ? 1.0f
+                                                    : multilingual_similarity(sm.norm_base, sm.norm_cand, eff_lang);
+                            if (sm.exact_equivalent || s_sim >= (sm.matched_anchors >= 2 ? 0.65f : 0.72f)) {
+                                if (sf < 0) {
+                                    sf = bh->start_frame;
+                                    ef = bh->end_frame;
+                                }
+                                const bool real_ctc = bh->combined_score > -50.0f;
+                                proposals.push_back({s_byte, e_byte, core, ac.repl, ac.canonical, ac.tier, s_sim, sf, ef,
+                                                     false, real_ctc, false, false,
+                                                     real_ctc ? bh->combined_score : -1e9f, real_ctc,
+                                                     sm.exact_equivalent, sm.anchored_match, sm.matched_anchors});
+                                continue;
+                            }
+                        }
+                    }
                     const bool ortho_full = cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(ac.repl, core);
                     const bool ortho_stem = cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(ac.repl, c_stem);
                     const bool exact_ortho = ortho_full || ortho_stem;
@@ -2626,9 +3353,19 @@ std::string run_verified_precision_chunk(
                         ef = bh->end_frame;
                     }
                     const bool real_ctc = bh->combined_score > -50.0f;
+                    int b_anch = 0;
+                    if (!is_legacy && (j - i) >= 2 && r_words >= 2) {
+                        std::vector<std::string> bw_v, rw_v;
+                        for (size_t k = i; k < j; ++k)
+                            bw_v.push_back(norm_word_alnum(raw_toks[k].raw, cf_tbl));
+                        for (const auto& wt : split_ws_tokens(ac.repl))
+                            rw_v.push_back(norm_word_alnum(wt.raw, cf_tbl));
+                        b_anch = count_shared_exact_words(bw_v, rw_v, eff_lang, &vindex->word_df);
+                    }
                     proposals.push_back({s_byte, e_byte, core, repl_suf, ac.canonical, ac.tier, sim, sf, ef,
                                          false, real_ctc, exact_ortho, false,
-                                         real_ctc ? bh->combined_score : -1e9f, real_ctc});
+                                         real_ctc ? bh->combined_score : -1e9f, real_ctc,
+                                         false, false, b_anch});
                 }
             }
         }
@@ -2668,6 +3405,9 @@ std::string run_verified_precision_chunk(
             d.is_ctc_spotted = d.is_ctc_spotted || p.is_ctc_spotted;
             d.is_exact_ortho = d.is_exact_ortho || p.is_exact_ortho;
             d.is_exact_cjk_homo = d.is_exact_cjk_homo || p.is_exact_cjk_homo;
+            d.is_equiv_itn = d.is_equiv_itn || p.is_equiv_itn;
+            d.is_anchored_struct = d.is_anchored_struct || p.is_anchored_struct;
+            d.matched_anchors = std::max(d.matched_anchors, p.matched_anchors);
             if (p.has_spot_score) {
                 d.spot_score = d.has_spot_score ? std::max(d.spot_score, p.spot_score) : p.spot_score;
                 d.has_spot_score = true;
@@ -2680,12 +3420,16 @@ std::string run_verified_precision_chunk(
     for (auto& kv : dedup)
         ranked.push_back(std::move(kv.second));
     std::sort(ranked.begin(), ranked.end(), [](const VerifiedProposal& a, const VerifiedProposal& b) {
+        if (a.is_equiv_itn != b.is_equiv_itn)
+            return a.is_equiv_itn > b.is_equiv_itn;
         if (a.from_prompted_decode != b.from_prompted_decode)
             return a.from_prompted_decode > b.from_prompted_decode;
         if (a.is_exact_ortho != b.is_exact_ortho)
             return a.is_exact_ortho > b.is_exact_ortho;
         if (a.is_exact_cjk_homo != b.is_exact_cjk_homo)
             return a.is_exact_cjk_homo > b.is_exact_cjk_homo;
+        if (a.is_anchored_struct != b.is_anchored_struct)
+            return a.is_anchored_struct > b.is_anchored_struct;
         return a.phonetic_sim > b.phonetic_sim;
     });
     if ((int)ranked.size() > cfg.max_proposals)
@@ -2694,35 +3438,111 @@ std::string run_verified_precision_chunk(
     const auto base_ids = cb.tokenize_aed(base_text);
     float base_sum_lp = 0.0f;
     std::vector<float> base_tok_lps;
-    if (!cb.score_aed(base_ids, base_sum_lp, base_tok_lps))
-        return base_text;
+    int valid_kv_prefix = -1;
+    const bool can_reuse_greedy = !ran_prompted_decode && cb.greedy_kv_valid && cb.greedy_ended_eos &&
+                                  cb.greedy_base_ids != nullptr && cb.greedy_base_lps != nullptr &&
+                                  *cb.greedy_base_ids == base_ids && cb.greedy_base_lps->size() == base_ids.size() &&
+                                  std::isfinite(cb.greedy_eos_lp);
+    if (can_reuse_greedy) {
+        base_tok_lps = *cb.greedy_base_lps;
+        double sum = (double)cb.greedy_eos_lp;
+        bool all_fin = true;
+        for (float lp_v : base_tok_lps) {
+            if (!std::isfinite(lp_v)) {
+                all_fin = false;
+                break;
+            }
+            sum += (double)lp_v;
+        }
+        if (all_fin) {
+            base_sum_lp = (float)sum;
+            valid_kv_prefix = (int)base_ids.size();
+        }
+    }
+    if (valid_kv_prefix < 0) {
+        if (!cb.score_aed(base_ids, base_sum_lp, base_tok_lps))
+            return base_text;
+        valid_kv_prefix = (int)base_ids.size();
+    }
 
     const bool can_ctc = (ctc_logits != nullptr && T_enc > 0 && V_ctc > 0 && blank_id >= 0 && (bool)cb.encode_ctc);
 
-    struct ScoredEdit {
-        float raw_delta_aed;
-        AppliedEdit edit;
+    // Pre-tokenize all proposals and compute exact token LCP/suffix so we can score candidates
+    // in descending n_pref order, preserving baseline KV slots [0 .. P + n_pref - 1) in-place!
+    struct PreparedProp {
+        size_t orig_idx = 0;
+        std::vector<int32_t> c_ids;
+        size_t n_pref = 0;
+        size_t n_suff = 0;
+        size_t rc_suff = 0; // true right-context tokens strictly AFTER prop.end_byte (never inside entity!)
     };
-    std::vector<ScoredEdit> scored;
-
-    for (const auto& prop : ranked) {
+    std::vector<PreparedProp> prep;
+    prep.reserve(ranked.size());
+    for (size_t pi = 0; pi < ranked.size(); ++pi) {
+        const auto& prop = ranked[pi];
         const std::string cand_text =
             base_text.substr(0, prop.start_byte) + prop.replacement + base_text.substr(prop.end_byte);
-        const auto c_ids = cb.tokenize_aed(cand_text);
-        float cand_sum_lp = 0.0f;
-        std::vector<float> cand_tok_lps;
-        if (!cb.score_aed(c_ids, cand_sum_lp, cand_tok_lps))
-            continue;
-
-        const size_t min_len = std::min(base_ids.size(), c_ids.size());
+        PreparedProp pp;
+        pp.orig_idx = pi;
+        pp.c_ids = cb.tokenize_aed(cand_text);
+        const size_t min_len = std::min(base_ids.size(), pp.c_ids.size());
         size_t n_pref = 0;
-        while (n_pref < min_len && base_ids[n_pref] == c_ids[n_pref])
+        while (n_pref < min_len && base_ids[n_pref] == pp.c_ids[n_pref])
             ++n_pref;
         const size_t max_suff = min_len - n_pref;
         size_t n_suff = 0;
         while (n_suff < max_suff &&
-               base_ids[base_ids.size() - 1 - n_suff] == c_ids[c_ids.size() - 1 - n_suff])
+               base_ids[base_ids.size() - 1 - n_suff] == pp.c_ids[pp.c_ids.size() - 1 - n_suff])
             ++n_suff;
+        pp.n_pref = n_pref;
+        pp.n_suff = n_suff;
+        if (n_suff > 0 && prop.end_byte < base_text.size()) {
+            const size_t base_upto_end = cb.tokenize_aed(base_text.substr(0, prop.end_byte)).size();
+            const size_t cand_upto_end =
+                cb.tokenize_aed(base_text.substr(0, prop.start_byte) + prop.replacement).size();
+            const size_t b_rem = base_ids.size() > base_upto_end ? (base_ids.size() - base_upto_end) : 0;
+            const size_t c_rem = pp.c_ids.size() > cand_upto_end ? (pp.c_ids.size() - cand_upto_end) : 0;
+            pp.rc_suff = std::min(n_suff, std::min(b_rem, c_rem));
+        } else {
+            pp.rc_suff = 0;
+        }
+        prep.push_back(std::move(pp));
+    }
+    if (cb.score_aed_suffix) {
+        std::stable_sort(prep.begin(), prep.end(), [](const PreparedProp& a, const PreparedProp& b) {
+            return a.n_pref > b.n_pref;
+        });
+    }
+
+    struct ScoredEdit {
+        float raw_delta_aed;
+        bool skip_joint_aed;
+        AppliedEdit edit;
+    };
+    std::vector<ScoredEdit> scored;
+
+    for (const auto& pp : prep) {
+        const auto& prop = ranked[pp.orig_idx];
+        const auto& c_ids = pp.c_ids;
+        const size_t n_pref = pp.n_pref;
+        const size_t n_suff = pp.n_suff;
+        const size_t rc_suff = is_legacy ? pp.n_suff : pp.rc_suff;
+
+        float cand_sum_lp = 0.0f;
+        std::vector<float> cand_tok_lps;
+        bool ok_aed = false;
+        if (cb.score_aed_suffix && (int)n_pref <= valid_kv_prefix) {
+            ok_aed = cb.score_aed_suffix(c_ids, n_pref, base_tok_lps, cand_sum_lp, cand_tok_lps);
+            if (ok_aed)
+                valid_kv_prefix = std::min(valid_kv_prefix, (int)n_pref);
+            else
+                valid_kv_prefix = -1;
+        } else {
+            ok_aed = cb.score_aed(c_ids, cand_sum_lp, cand_tok_lps);
+            valid_kv_prefix = -1;
+        }
+        if (!ok_aed)
+            continue;
 
         const int len_orig = std::max(1, (int)(base_ids.size() - n_pref - n_suff));
         const int len_cand = std::max(1, (int)(c_ids.size() - n_pref - n_suff));
@@ -2742,7 +3562,20 @@ std::string run_verified_precision_chunk(
         // Hard Veto 1: Right-context grammaticality drop over next 4-6 tokens
         float delta_right_ctx = 0.0f;
         float max_rc_drop = cfg.max_right_context_drop;
-        if (prop.is_exact_ortho) {
+        if (prop.is_equiv_itn) {
+            max_rc_drop = 8.0f;
+        } else if (prop.is_anchored_struct) {
+            bool state_abbrev_tail = false;
+            if (prop.replacement.size() >= 4) {
+                const size_t n_r = prop.replacement.size();
+                if (prop.replacement[n_r - 3] == ' ' &&
+                    prop.replacement[n_r - 2] >= 'A' && prop.replacement[n_r - 2] <= 'Z' &&
+                    prop.replacement[n_r - 1] >= 'A' && prop.replacement[n_r - 1] <= 'Z') {
+                    state_abbrev_tail = true;
+                }
+            }
+            max_rc_drop = state_abbrev_tail ? 10.5f : 4.0f;
+        } else if (prop.is_exact_ortho) {
             max_rc_drop = (split_ws_tokens(prop.replacement).size() >= 2 &&
                            is_distinctive_orthography(prop.original, prop.replacement))
                               ? 3.0f
@@ -2752,10 +3585,10 @@ std::string run_verified_precision_chunk(
         } else if (prop.from_prompted_decode && base_span_mean_lp <= -0.50f && prop.phonetic_sim >= 0.90f) {
             max_rc_drop = cfg.max_right_context_drop_ortho;
         }
-        if (n_suff > 0 && base_tok_lps.size() > n_suff && cand_tok_lps.size() > n_suff) {
-            const size_t check_k = std::min<size_t>(n_suff, 6);
-            const size_t b_rc0 = base_ids.size() - n_suff;
-            const size_t c_rc0 = c_ids.size() - n_suff;
+        if (rc_suff > 0 && base_tok_lps.size() > rc_suff && cand_tok_lps.size() > rc_suff) {
+            const size_t check_k = std::min<size_t>(rc_suff, 6);
+            const size_t b_rc0 = base_ids.size() - rc_suff;
+            const size_t c_rc0 = c_ids.size() - rc_suff;
             if (b_rc0 + check_k <= base_tok_lps.size() && c_rc0 + check_k <= cand_tok_lps.size()) {
                 float sb = 0.0f, sc = 0.0f;
                 for (size_t k = 0; k < check_k; ++k) {
@@ -2763,8 +3596,16 @@ std::string run_verified_precision_chunk(
                     sc += cand_tok_lps[c_rc0 + k];
                 }
                 delta_right_ctx = sc - sb;
-                if (delta_right_ctx < -max_rc_drop)
+                if (delta_right_ctx < -max_rc_drop) {
+                    if (trace_verified) {
+                        fprintf(stderr,
+                                "[vp5-trace] VETO-RC orig=%s -> repl=%s | drc=%.2f < -%.2f sim=%.3f eq=%d anchS=%d nAnc=%d\n",
+                                prop.original.c_str(), prop.replacement.c_str(), delta_right_ctx, max_rc_drop,
+                                prop.phonetic_sim, (int)prop.is_equiv_itn, (int)prop.is_anchored_struct,
+                                prop.matched_anchors);
+                    }
                     continue;
+                }
             }
         }
 
@@ -2800,25 +3641,65 @@ std::string run_verified_precision_chunk(
             plain_lower_to_title = r_ok;
         }
 
-        // Local exact checked CTC window comparison
+        // Local exact checked CTC window comparison (symmetric best-of-variant relative CTC in vp5)
         bool has_ctc = false;
         float delta_ctc = 0.0f;
         if (can_ctc && prop.start_frame >= 0 && prop.end_frame > prop.start_frame) {
             const int ws = std::max(0, prop.start_frame - 2);
             const int we = std::min(T_enc, prop.end_frame + 2);
-            const auto o_lbls = cb.encode_ctc(prop.original);
-            const auto c_lbls = cb.encode_ctc(prop.replacement);
-            if (!o_lbls.empty() && !c_lbls.empty() && we > ws) {
-                float sc_o = 0.0f, sc_c = 0.0f;
-                const bool ok_o = cohere_v2_spotter_impl::score_ctc_window_checked(
-                    ctc_logits, T_enc, V_ctc, o_lbls.data(), (int)o_lbls.size(), ws, we, blank_id,
-                    ctc_logits_are_log_probs, sc_o);
-                const bool ok_c = cohere_v2_spotter_impl::score_ctc_window_checked(
-                    ctc_logits, T_enc, V_ctc, c_lbls.data(), (int)c_lbls.size(), ws, we, blank_id,
-                    ctc_logits_are_log_probs, sc_c);
-                if (ok_o && ok_c) {
-                    has_ctc = true;
-                    delta_ctc = (sc_c - sc_o) / (float)std::max(o_lbls.size(), c_lbls.size());
+            if (we > ws) {
+                if (is_legacy) {
+                    const auto o_lbls = cb.encode_ctc(prop.original);
+                    const auto c_lbls = cb.encode_ctc(prop.replacement);
+                    if (!o_lbls.empty() && !c_lbls.empty()) {
+                        float sc_o = 0.0f, sc_c = 0.0f;
+                        const bool ok_o = cohere_v2_spotter_impl::score_ctc_window_relative_checked(
+                            ctc_logits, T_enc, V_ctc, o_lbls.data(), (int)o_lbls.size(), ws, we, blank_id, sc_o);
+                        const bool ok_c = cohere_v2_spotter_impl::score_ctc_window_relative_checked(
+                            ctc_logits, T_enc, V_ctc, c_lbls.data(), (int)c_lbls.size(), ws, we, blank_id, sc_c);
+                        if (ok_o && ok_c) {
+                            has_ctc = true;
+                            delta_ctc = (sc_c - sc_o) / (float)std::max(o_lbls.size(), c_lbls.size());
+                        }
+                    }
+                } else {
+                    auto best_variant_ctc = [&](const std::string& txt, float& out_best, size_t& out_len) -> bool {
+                        const std::string cf = cohere_v2_spotter_impl::casefold_utf8(txt, cf_tbl);
+                        const auto vars = cohere_v2_itn::generate_surface_variants(txt, cf, eff_lang, 5);
+                        std::vector<std::vector<int32_t>> seen_lbls;
+                        bool any_ok = false;
+                        out_best = -1e30f;
+                        out_len = 1;
+                        for (const auto& v : vars) {
+                            auto lbls = cb.encode_ctc(v.text);
+                            if (lbls.empty())
+                                continue;
+                            bool dup = false;
+                            for (const auto& prev : seen_lbls) {
+                                if (prev == lbls) { dup = true; break; }
+                            }
+                            if (dup)
+                                continue;
+                            seen_lbls.push_back(lbls);
+                            float sc = 0.0f;
+                            if (cohere_v2_spotter_impl::score_ctc_window_relative_checked(
+                                    ctc_logits, T_enc, V_ctc, lbls.data(), (int)lbls.size(), ws, we, blank_id, sc)) {
+                                const float adj = sc - v.ctc_penalty;
+                                if (!any_ok || adj > out_best) {
+                                    any_ok = true;
+                                    out_best = adj;
+                                    out_len = lbls.size();
+                                }
+                            }
+                        }
+                        return any_ok;
+                    };
+                    float sc_o = 0.0f, sc_c = 0.0f;
+                    size_t lo = 1, lc = 1;
+                    if (best_variant_ctc(prop.original, sc_o, lo) && best_variant_ctc(prop.replacement, sc_c, lc)) {
+                        has_ctc = true;
+                        delta_ctc = (sc_c - sc_o) / (float)std::max<size_t>(1, std::max(lo, lc));
+                    }
                 }
             }
         }
@@ -2828,8 +3709,24 @@ std::string run_verified_precision_chunk(
         const float ctc_weighted =
             has_ctc ? (0.6f * std::max(0.0f, delta_ctc) + 0.15f * std::min(0.0f, delta_ctc)) : 0.0f;
         float ver_score = 0.65f * delta_aed + ctc_weighted;
+        const bool skip_joint = (!is_legacy && (prop.is_equiv_itn || prop.is_anchored_struct));
 
-        if (prop.is_exact_ortho && cfg.allow_exact_ortho_snap) {
+        if (!is_legacy && prop.is_equiv_itn) {
+            // Deterministic reversible ITN canonicalization (all typed fields verified identical)
+            accepted = true;
+            ver_score = 32.0f + (float)prop.matched_anchors + 0.05f * delta_aed +
+                        (prop.from_prompted_decode ? 1.0f : 0.0f);
+        } else if (!is_legacy && prop.is_anchored_struct) {
+            // Structured email / address / place where ALL protected numeric, state, and '@' fields match identically
+            const float min_s_strict = (prop.matched_anchors >= 2 || prop.from_prompted_decode || prop.is_ctc_spotted) ? 0.72f : 0.78f;
+            const float min_s_bal = (prop.matched_anchors >= 2) ? 0.66f : 0.72f;
+            const float req_sim = is_balanced ? min_s_bal : min_s_strict;
+            if (prop.phonetic_sim >= req_sim && delta_aed >= -18.0f && (!has_ctc || delta_ctc >= -4.2f)) {
+                accepted = true;
+                ver_score = 18.0f + 4.0f * prop.phonetic_sim + (float)prop.matched_anchors + 0.05f * delta_aed +
+                            (prop.from_prompted_decode ? 1.0f : 0.0f);
+            }
+        } else if (prop.is_exact_ortho && cfg.allow_exact_ortho_snap) {
             if (is_distinctive_orthography(prop.original, prop.replacement) && delta_aed >= -cfg.max_aed_drop_ortho) {
                 accepted = true;
                 ver_score = delta_aed + 14.0f + (prop.from_prompted_decode ? 1.0f : 0.0f);
@@ -2840,12 +3737,27 @@ std::string run_verified_precision_chunk(
                 ver_score = delta_aed + 26.0f + (prop.from_prompted_decode ? 1.0f : 0.0f);
             }
         } else if (plain_lower_to_title) {
-            if (has_ctc && delta_ctc > 0.5f &&
+            const float ctc_req = is_balanced ? 0.25f : 0.5f;
+            if (has_ctc && delta_ctc > ctc_req &&
                 (delta_aed > 0.0f || (base_span_mean_lp <= -0.50f && prop.is_ctc_spotted &&
-                                      prop.from_prompted_decode && delta_aed >= -2.5f))) {
+                                      prop.from_prompted_decode && delta_aed >= (is_balanced ? -3.5f : -2.5f)))) {
                 accepted = true;
                 ver_score = 1.0f + delta_aed + delta_ctc;
             }
+        } else if (!is_legacy && prop.matched_anchors >= 1 && !plain_lower_to_title &&
+                   ((prop.phonetic_sim >= (is_balanced ? 0.84f : 0.88f) && delta_right_ctx >= -1.0f &&
+                     delta_aed >= (is_balanced ? -7.5f : -6.5f) && (!has_ctc || delta_ctc >= (is_balanced ? -1.8f : -1.2f)) &&
+                     (prop.from_prompted_decode || prop.is_ctc_spotted || prop.phonetic_sim >= 0.91f)) ||
+                    (prop.matched_anchors >= 2 && prop.is_ctc_spotted &&
+                     prop.phonetic_sim >= (is_balanced ? 0.76f : 0.78f) && delta_right_ctx >= -0.5f &&
+                     delta_aed >= (is_balanced ? -5.5f : -4.5f) && (!has_ctc || delta_ctc >= -1.0f)) ||
+                    (prop.phonetic_sim >= 0.94f && delta_right_ctx >= -0.5f &&
+                     delta_aed >= (is_balanced ? -9.5f : -8.5f) && (!has_ctc || delta_ctc >= -2.0f)))) {
+            // Anchored multi-word proper-noun/org spelling fix (e.g. "Anovis Bio"->"Annovis Bio",
+            // "Emmanuel Fry"->"Emmanuel Frye", "Lazaro Kunanan"->"Lazaro Cunanan")
+            accepted = true;
+            ver_score = 4.0f + 0.4f * delta_aed + ctc_weighted + 4.0f * (prop.phonetic_sim - 0.80f) +
+                        (prop.from_prompted_decode ? 1.0f : 0.0f);
         } else if (is_confident) {
             if (delta_aed >= cfg.min_aed_delta_confident && (!has_ctc || delta_ctc >= -0.25f)) {
                 accepted = true;
@@ -2858,9 +3770,10 @@ std::string run_verified_precision_chunk(
                        delta_right_ctx >= -0.25f && (prop.from_prompted_decode || prop.is_ctc_spotted)) {
                 accepted = true;
                 ver_score = 1.5f + 0.5f * delta_aed + 4.0f * (prop.phonetic_sim - 0.90f);
-            } else if (prop.is_ctc_spotted && delta_aed >= -4.5f && delta_right_ctx >= -1.2f && has_ctc &&
-                       delta_ctc >= -1.5f &&
-                       ((prop.from_prompted_decode && prop.phonetic_sim >= 0.68f) || prop.phonetic_sim >= 0.85f)) {
+            } else if (prop.is_ctc_spotted && delta_aed >= (is_balanced ? -5.5f : -4.5f) &&
+                       delta_right_ctx >= -1.2f && has_ctc && delta_ctc >= -1.5f &&
+                       ((prop.from_prompted_decode && prop.phonetic_sim >= (is_balanced ? 0.65f : 0.68f)) ||
+                        prop.phonetic_sim >= (is_balanced ? 0.82f : 0.85f))) {
                 accepted = true;
                 ver_score = 1.5f + 0.4f * delta_aed + 0.5f * delta_ctc + 3.0f * (prop.phonetic_sim - 0.65f);
             }
@@ -2868,25 +3781,32 @@ std::string run_verified_precision_chunk(
             const bool corrob = prop.from_prompted_decode || prop.is_ctc_spotted;
             const bool rc_relaxed = delta_right_ctx < -cfg.max_right_context_drop;
             if (prop.is_ctc_spotted && prop.from_prompted_decode && base_span_mean_lp <= -0.25f && has_ctc &&
-                delta_ctc > 0.0f && delta_aed >= -3.5f && delta_right_ctx >= -0.5f && prop.phonetic_sim >= 0.50f) {
+                delta_ctc > 0.0f && delta_aed >= (is_balanced ? -4.5f : -3.5f) && delta_right_ctx >= -0.5f &&
+                prop.phonetic_sim >= 0.50f) {
                 accepted = true;
                 ver_score = 2.0f + 0.5f * delta_aed + delta_ctc + 2.0f * prop.phonetic_sim;
             } else {
+                const float bal_sim_shift = is_balanced ? 0.04f : 0.0f;
+                const float bal_aed_shift = is_balanced ? 1.5f : 0.0f;
                 const float min_sim =
-                    corrob ? cfg.min_sim_prompt_corroborated : std::max(cfg.min_sim_direct_ctc, cfg.text_phonetic_min_sim);
-                float max_aed_drop = cfg.max_aed_drop_uncertain;
+                    (corrob ? cfg.min_sim_prompt_corroborated : std::max(cfg.min_sim_direct_ctc, cfg.text_phonetic_min_sim)) -
+                    bal_sim_shift;
+                float max_aed_drop = cfg.max_aed_drop_uncertain + bal_aed_shift;
                 if (rc_relaxed) {
-                    max_aed_drop = 5.0f;
+                    max_aed_drop = 5.0f + bal_aed_shift;
                 } else if (prop.phonetic_sim >= cfg.high_sim_threshold && prop.is_ctc_spotted && has_ctc &&
                            delta_ctc >= -1.5f && delta_right_ctx >= -1.1f) {
-                    max_aed_drop = 8.8f;
+                    max_aed_drop = 8.8f + bal_aed_shift;
                 } else if (corrob && base_span_mean_lp <= -0.25f && delta_right_ctx >= -1.1f &&
-                           prop.phonetic_sim >= ((prop.is_ctc_spotted && prop.from_prompted_decode) ? 0.68f : 0.72f)) {
-                    max_aed_drop = 7.5f;
+                           prop.phonetic_sim >= ((prop.is_ctc_spotted && prop.from_prompted_decode) ? 0.68f : 0.72f) - bal_sim_shift) {
+                    max_aed_drop = 7.5f + bal_aed_shift;
+                } else if (prop.is_ctc_spotted && has_ctc && delta_ctc >= 1.5f &&
+                           prop.phonetic_sim >= 0.80f && delta_right_ctx >= -0.3f && base_span_mean_lp <= -0.15f) {
+                    max_aed_drop = 6.5f + bal_aed_shift;
                 } else if (corrob && prop.phonetic_sim >= cfg.high_sim_threshold && delta_right_ctx >= -0.6f) {
-                    max_aed_drop = 6.5f;
+                    max_aed_drop = 6.5f + bal_aed_shift;
                 } else if (!corrob && prop.phonetic_sim >= cfg.high_sim_threshold && delta_right_ctx >= -0.6f) {
-                    max_aed_drop = 5.6f;
+                    max_aed_drop = 5.6f + bal_aed_shift;
                 }
                 const float min_ctc_allowed =
                     (prop.from_prompted_decode && delta_aed >= -3.5f && prop.phonetic_sim >= 0.80f)
@@ -2899,10 +3819,10 @@ std::string run_verified_precision_chunk(
                     const float spot_b = prop.is_ctc_spotted ? 1.2f : 0.0f;
                     const float sim_b = 6.0f * (prop.phonetic_sim - 0.60f);
                     ver_score = 0.60f * delta_aed + ctc_weighted + unc_gain + corrob_b + spot_b + sim_b;
-                    const float score_thresh = corrob ? 0.0f : 0.25f;
+                    const float score_thresh = (corrob ? 0.0f : 0.25f) - (is_balanced ? 0.35f : 0.0f);
                     const bool tier2_high_sim = !corrob && !rc_relaxed &&
                                                 prop.phonetic_sim >= cfg.high_sim_threshold &&
-                                                delta_aed >= -5.5f && delta_right_ctx >= -0.6f &&
+                                                delta_aed >= -(5.5f + bal_aed_shift) && delta_right_ctx >= -0.6f &&
                                                 (!has_ctc || delta_ctc >= -3.6f);
                     if (ver_score > score_thresh || tier2_high_sim) {
                         accepted = true;
@@ -2913,9 +3833,18 @@ std::string run_verified_precision_chunk(
             }
         }
 
+        if (trace_verified) {
+            fprintf(stderr,
+                    "[vp5-trace] orig=%s -> repl=%s | acc=%d sim=%.3f daed=%.2f dctc=%.2f(has=%d) drc=%.2f blp=%.2f "
+                    "pr=%d sp=%d eq=%d anchS=%d nAnc=%d ortho=%d plt=%d\n",
+                    prop.original.c_str(), prop.replacement.c_str(), (int)accepted, prop.phonetic_sim, delta_aed,
+                    delta_ctc, (int)has_ctc, delta_right_ctx, base_span_mean_lp, (int)prop.from_prompted_decode,
+                    (int)prop.is_ctc_spotted, (int)prop.is_equiv_itn, (int)prop.is_anchored_struct,
+                    prop.matched_anchors, (int)prop.is_exact_ortho, (int)plain_lower_to_title);
+        }
         if (!accepted)
             continue;
-        scored.push_back({cand_sum_lp - base_sum_lp,
+        scored.push_back({cand_sum_lp - base_sum_lp, skip_joint,
                           {prop.start_byte, prop.end_byte, prop.original, prop.replacement, prop.canonical,
                            delta_aed, ver_score}});
     }
@@ -2961,26 +3890,51 @@ std::string run_verified_precision_chunk(
 
     std::string final_text = assemble(accepted_pairs);
 
-    // Apples-to-apples raw joint multi-edit check when >= 2 edits survive
+    // Apples-to-apples raw joint multi-edit check when >= 2 lexical edits survive
+    // (deterministic ITN / structured edits are excluded from the lexical AED sum check)
     if (cfg.verify_joint_edits && accepted_pairs.size() >= 2) {
-        while (accepted_pairs.size() >= 2) {
-            const std::string cand_joint = assemble(accepted_pairs);
+        std::vector<ScoredEdit> lex_pairs, itn_pairs;
+        for (const auto& se : accepted_pairs) {
+            if (se.skip_joint_aed)
+                itn_pairs.push_back(se);
+            else
+                lex_pairs.push_back(se);
+        }
+        while (lex_pairs.size() >= 2) {
+            const std::string cand_joint = assemble(lex_pairs);
             const auto j_ids = cb.tokenize_aed(cand_joint);
             float j_sum_lp = 0.0f;
             std::vector<float> j_tok_lps;
-            if (!cb.score_aed(j_ids, j_sum_lp, j_tok_lps))
+            size_t j_pref = 0;
+            const size_t j_min = std::min(base_ids.size(), j_ids.size());
+            while (j_pref < j_min && base_ids[j_pref] == j_ids[j_pref])
+                ++j_pref;
+            bool ok_j = false;
+            if (cb.score_aed_suffix && (int)j_pref <= valid_kv_prefix) {
+                ok_j = cb.score_aed_suffix(j_ids, j_pref, base_tok_lps, j_sum_lp, j_tok_lps);
+                if (ok_j)
+                    valid_kv_prefix = std::min(valid_kv_prefix, (int)j_pref);
+                else
+                    valid_kv_prefix = -1;
+            } else {
+                ok_j = cb.score_aed(j_ids, j_sum_lp, j_tok_lps);
+                valid_kv_prefix = -1;
+            }
+            if (!ok_j)
                 break;
             const float joint_delta_raw = j_sum_lp - base_sum_lp;
             float sum_indiv_raw = 0.0f;
-            for (const auto& se : accepted_pairs)
+            for (const auto& se : lex_pairs)
                 sum_indiv_raw += se.raw_delta_aed;
             if (joint_delta_raw < sum_indiv_raw - 8.0f) {
-                accepted_pairs.pop_back();
+                lex_pairs.pop_back();
             } else {
-                final_text = cand_joint;
                 break;
             }
         }
+        accepted_pairs.clear();
+        accepted_pairs.insert(accepted_pairs.end(), itn_pairs.begin(), itn_pairs.end());
+        accepted_pairs.insert(accepted_pairs.end(), lex_pairs.begin(), lex_pairs.end());
         final_text = assemble(accepted_pairs);
     }
 

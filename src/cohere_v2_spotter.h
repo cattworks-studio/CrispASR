@@ -13,9 +13,12 @@
 #pragma once
 
 #include "cohere_v2.h"
+#include "cohere_v2_itn.h"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,11 +45,16 @@ struct CompiledSpotter {
     // Canonical_cf -> localized display surface (when localized forms were supplied for this language).
     std::unordered_map<std::string, std::string> localized_for_lang;
     // Indexed subset (length-filtered & deduplicated by (canonical_cf, labels)) in CSR layout.
-    std::vector<int32_t> indexed_to_all; // size N_idx -> index into all_terms
-    std::vector<int32_t> label_offsets;  // size N_idx + 1
-    std::vector<int32_t> flat_labels;    // concatenated CTC label IDs
+    std::vector<int32_t> indexed_to_all;                  // size N_idx -> index into all_terms
+    std::vector<cohere_v2_itn::VariantKind> variant_kinds; // parallel to indexed_to_all
+    std::vector<int32_t> label_offsets;                   // size N_idx + 1
+    std::vector<int32_t> flat_labels;                     // concatenated CTC label IDs
     // Self-contained copy of the model's Unicode casefold table (optional, ~30 KB).
     std::unordered_map<uint32_t, std::string> casefold_table;
+    // Cached pre-compiled VerifiedIndex (built lazily once per (spotter, language) in cohere_v2_verified.cpp).
+    mutable std::mutex verified_index_mu;
+    mutable std::shared_ptr<const void> verified_index;
+    mutable std::string verified_index_lang;
 };
 
 // Lowercase / casefold UTF-8 string using optional model casefold table (ASCII fallback when NULL).
@@ -114,6 +122,20 @@ bool score_ctc_window_checked(
     int end_frame,
     int blank_id,
     bool logits_are_log_probs,
+    float& out_score);
+
+// Checked unnormalized marginal CTC forward log-score over [start_frame, end_frame) using raw
+// logits directly (omitting per-frame log-partition Z_t, which cancels identically when comparing
+// two label sequences over the exact same window [start_frame, end_frame)).
+bool score_ctc_window_relative_checked(
+    const float* ctc_logits,
+    int T_enc,
+    int V_ctc,
+    const int32_t* labels,
+    int n_labels,
+    int start_frame,
+    int end_frame,
+    int blank_id,
     float& out_score);
 
 // Exact marginal CTC forward log-likelihood over [start_frame, end_frame) (sentinel -50*M on invalid).

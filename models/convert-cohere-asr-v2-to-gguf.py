@@ -225,8 +225,15 @@ def main():
 
     cfg = read_json("config.json")
     # The timestamp-head keys (word_timestamp_*, word_boundary_*) may sit in a nested alignment_head_config
-    # (rc08 repos' PR #1); top-level keys win, so both layouts give the same GGUF.
-    cfg = {**cfg.get("alignment_head_config", {}), **cfg}
+    # (rc08 repos' PR #1 and final HF release); top-level keys win, so both layouts give the same GGUF.
+    ahc = cfg.get("alignment_head_config", {})
+    cfg = {
+        **ahc,
+        **({"word_timestamp_vocab_size": ahc["vocab_size"]} if "vocab_size" in ahc else {}),
+        **({"word_boundary_hidden_size": ahc["hidden_size"]} if "hidden_size" in ahc else {}),
+        **({"word_boundary_kernel_size": ahc["kernel_size"]} if "kernel_size" in ahc else {}),
+        **cfg,
+    }
     proc = read_json("processor_config.json")
     if cfg.get("model_type") != "cohere_asr_v2":
         sys.exit(f"ERROR: model_type is {cfg.get('model_type')!r}, expected 'cohere_asr_v2'")

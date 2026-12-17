@@ -113,7 +113,8 @@ public:
                     sp.stage_a_min_mean_logp = -9.0f;
                     sp.stage_a_top_k = 250;
                     if (use_verified) {
-                        // Exact Kiita Nano v1.5.0 vp4.1 verified precision preset
+                        // Kiita Nano v1.6.0 vp5 verified precision defaults (preset controlled via
+                        // CRISPASR_COHERE_V2_VERIFIED_PRESET=strict|balanced|legacy, default strict)
                         sp.use_max_shifted_logits = false;
                         sp.min_llr_per_label = -3.6f;
                         sp.stage_b_top_k = 16;
@@ -149,10 +150,16 @@ public:
                 spotter_ = cohere_v2_spotter_create(ctx_, cterms.data(), (int)cterms.size(), glang, sp);
                 if (spotter_) {
                     cohere_v2_set_spotter(ctx_, spotter_);
-                    if (!p.no_prints)
-                        fprintf(stderr, "crispasr[cohere_v2]: compiled %sCTC spotter (%d indexed / %d terms) from '%s'\n",
-                                use_verified ? "vp4.1 verified " : "",
-                                cohere_v2_spotter_num_indexed(spotter_), cohere_v2_spotter_num_terms(spotter_), gp);
+                    if (!p.no_prints) {
+                        const char* preset_env = std::getenv("CRISPASR_COHERE_V2_VERIFIED_PRESET");
+                        const char* preset_lbl = (preset_env && *preset_env) ? preset_env : "strict";
+                        if (use_verified)
+                            fprintf(stderr, "crispasr[cohere_v2]: compiled vp5 (%s) verified CTC spotter (%d indexed / %d terms) from '%s'\n",
+                                    preset_lbl, cohere_v2_spotter_num_indexed(spotter_), cohere_v2_spotter_num_terms(spotter_), gp);
+                        else
+                            fprintf(stderr, "crispasr[cohere_v2]: compiled CTC spotter (%d indexed / %d terms) from '%s'\n",
+                                    cohere_v2_spotter_num_indexed(spotter_), cohere_v2_spotter_num_terms(spotter_), gp);
+                    }
                 }
             }
         }

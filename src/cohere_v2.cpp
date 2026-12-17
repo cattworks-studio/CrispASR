@@ -200,6 +200,10 @@ struct cohere_v2_context {
     const cohere_v2_spotter_impl::CompiledSpotter* spotter = nullptr;
     std::string prev_context;
     cohere_v2_spotter_result* last_spot_result = nullptr;
+    // KIITA_VERIFIED_PRECISION_PATCH_V5
+    int32_t verified_preset = COHERE_V2_VERIFIED_STRICT;
+    bool verified_prefix_reuse = true;
+    bool verified_gpu_gather = true;
     float frequency_penalty = 0.0f; // greedy: subtracted per earlier occurrence in the chunk; 0 = off
     int chunk_s = 0;                // caller's chunk length; 0 = the model's
     struct {
@@ -1089,7 +1093,8 @@ ggml_tensor* cross_attend(cohere_v2_context* c, ggml_context* g, ggml_tensor* q,
 // and attention reads fixed_lk cache slots under a mask (input "mask") that hides the unwritten ones.
 // The decoder over token ids `tid` (T) at positions `pos`; returns the last position's logits (V, 1).
 ggml_tensor* decoder_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* gf, ggml_tensor* tid, ggml_tensor* pos,
-                             ggml_tensor* mask, int T, int n_past, int fixed_lk, bool all_rows = false) {
+                             ggml_tensor* mask, int T, int n_past, int fixed_lk, bool all_rows = false,
+                             int logit_row_start = 0) {
     const auto& hp = c->m.hp;
     const int H = hp.dec_heads, hd = hp.dec_hd, d = hp.dec_d;
     core_attn::KvSelfAttnParams sp{};
@@ -1133,8 +1138,10 @@ ggml_tensor* decoder_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph*
     }
     if (!all_rows)
         x = ggml_view_2d(g, x, d, 1, x->nb[1], (size_t)(T - 1) * x->nb[1]);
+    else if (logit_row_start > 0 && logit_row_start < T)
+        x = ggml_view_2d(g, x, d, T - logit_row_start, x->nb[1], (size_t)logit_row_start * x->nb[1]);
     x = rms(g, x, c->m.dec_out_norm, hp.dec_eps);
-    return ggml_mul_mat(g, c->m.emb, x); // tied head, (V, 1), or (V, T) with all_rows
+    return ggml_mul_mat(g, c->m.emb, x); // tied head, (V, 1), or (V, T - logit_row_start) with all_rows
 }
 
 void set_decoder_inputs(ggml_cgraph* gf, const std::vector<int32_t>& ids, int n_past, int Lk);
@@ -1842,7 +1849,11 @@ int pick_token(const cohere_v2_context* c, const core_context_bias::MatchState& 
 
 bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector<int32_t>& prompt, int max_new,
             std::vector<int32_t>& out, std::vector<float>* logprobs, std::vector<float>* all_logits,
-            bool reuse_cross = false) {
+            bool reuse_cross = false, float* eos_lp_out = nullptr, bool* ended_eos_out = nullptr) {
+    if (eos_lp_out)
+        *eos_lp_out = 0.0f;
+    if (ended_eos_out)
+        *ended_eos_out = false;
     struct cond_decode_scratch {
         cohere_v2_context* c;
         bool active;
@@ -1964,8 +1975,13 @@ bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector
         if (all_logits)
             all_logits->insert(all_logits->end(), logits.begin(), logits.end());
         const int t = pick_token(c, hw, counts, logits.data(), (int)logits.size(), scratch);
-        if (t == hp.eos)
+        if (t == hp.eos) {
+            if (eos_lp_out)
+                *eos_lp_out = log_softmax_at(logits, hp.eos);
+            if (ended_eos_out)
+                *ended_eos_out = true;
             break;
+        }
         out.push_back(t);
         if (!counts.empty())
             counts[(size_t)t]++;
@@ -2619,69 +2635,179 @@ bool retry_repetitive_decode(cohere_v2_context* c, const float* enc, int T_enc, 
     return true;
 }
 
+// Core teacher-forced AED log-probability scorer for `feed_ids` starting at KV offset `n_past`,
+// extracting target log-probs for rows [logit_row_start .. feed_ids.size()) against `targets`
+// (size == feed_ids.size() - logit_row_start). Reuses warm c->cross_k/cross_vt and (when n_past > 0)
+// baseline self-attention KV slots [0 .. n_past).
+bool score_rows_aed_core(cohere_v2_context* c, const std::vector<int32_t>& feed_ids, int n_past, int logit_row_start,
+                         const std::vector<int32_t>& targets, bool use_gpu_gather, std::vector<float>& out_row_lps) {
+    out_row_lps.clear();
+    if (!c || feed_ids.empty() || !c->cross_buf || !ensure_kv(c))
+        return false;
+    const int T = (int)feed_ids.size();
+    const int Lk = n_past + T;
+    const int V = c->m.hp.vocab;
+    const int ctx_len = (int)c->kv_k->ne[1];
+    if (Lk > ctx_len || logit_row_start < 0 || logit_row_start >= T)
+        return false;
+    const int n_rows = T - logit_row_start;
+    if ((int)targets.size() != n_rows)
+        return false;
+
+    auto run_pass = [&](bool gpu_gather) -> bool {
+        graph_ctx r = new_graph(c);
+        ggml_tensor* tid = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
+        ggml_set_name(tid, "ids");
+        ggml_set_input(tid);
+        ggml_tensor* pos = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
+        ggml_set_name(pos, "pos");
+        ggml_set_input(pos);
+        ggml_tensor* mask = ggml_new_tensor_2d(r.g, c->flash ? GGML_TYPE_F16 : GGML_TYPE_F32, Lk, T);
+        ggml_set_name(mask, "mask");
+        ggml_set_input(mask);
+        ggml_tensor* y = decoder_forward(c, r.g, r.gf, tid, pos, mask, T, n_past, 0, true, logit_row_start);
+        if (gpu_gather) {
+            ggml_tensor* probs = ggml_soft_max(r.g, y); // [V, n_rows]
+            ggml_tensor* flat = ggml_reshape_2d(r.g, probs, 1, (int64_t)V * (int64_t)n_rows);
+            ggml_tensor* t_idx = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, n_rows);
+            ggml_set_name(t_idx, "target_idx");
+            ggml_set_input(t_idx);
+            ggml_tensor* sel = ggml_get_rows(r.g, flat, t_idx); // [1, n_rows]
+            ggml_set_name(sel, "selected_probs");
+            ggml_set_output(sel);
+            ggml_build_forward_expand(r.gf, sel);
+        } else {
+            ggml_set_name(y, "logits");
+            ggml_set_output(y);
+            ggml_build_forward_expand(r.gf, y);
+        }
+        ggml_free(r.g);
+        if (!compute(c, r.gf, "verify-aed"))
+            return false;
+        set_decoder_inputs(r.gf, feed_ids, n_past, Lk);
+        if (gpu_gather) {
+            std::vector<int32_t> flat_idx((size_t)n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+                const int32_t tgt = (targets[(size_t)i] >= 0 && targets[(size_t)i] < V) ? targets[(size_t)i] : 0;
+                flat_idx[(size_t)i] = i * V + tgt;
+            }
+            ggml_backend_tensor_set(ggml_graph_get_tensor(r.gf, "target_idx"), flat_idx.data(), 0,
+                                    (size_t)n_rows * sizeof(int32_t));
+            if (!run(c, r.gf, "verify-aed"))
+                return false;
+            std::vector<float> sel_probs((size_t)n_rows);
+            ggml_backend_tensor_get(ggml_graph_get_tensor(r.gf, "selected_probs"), sel_probs.data(), 0,
+                                    (size_t)n_rows * sizeof(float));
+            out_row_lps.resize((size_t)n_rows);
+            for (int i = 0; i < n_rows; ++i) {
+                const int32_t tgt = targets[(size_t)i];
+                if (tgt < 0 || tgt >= V) {
+                    out_row_lps[(size_t)i] = -50.0f;
+                    continue;
+                }
+                const float p = sel_probs[(size_t)i];
+                if (!(p > 1e-30f && std::isfinite(p)))
+                    return false; // underflow or non-finite: trigger exact CPU log-softmax fallback
+                out_row_lps[(size_t)i] = std::log(p);
+            }
+            return true;
+        }
+        if (!run(c, r.gf, "verify-aed"))
+            return false;
+        std::vector<float> rows((size_t)n_rows * (size_t)V);
+        ggml_backend_tensor_get(ggml_graph_get_tensor(r.gf, "logits"), rows.data(), 0, rows.size() * sizeof(float));
+        out_row_lps.resize((size_t)n_rows);
+        for (int i = 0; i < n_rows; ++i) {
+            const int32_t target = targets[(size_t)i];
+            const float* row = rows.data() + (size_t)i * (size_t)V;
+            float mx = row[0];
+            for (int v = 1; v < V; ++v)
+                if (row[v] > mx)
+                    mx = row[v];
+            double se = 0.0;
+            for (int v = 0; v < V; ++v)
+                se += std::exp((double)(row[v] - mx));
+            out_row_lps[(size_t)i] = (target >= 0 && target < V) ? (row[target] - mx - (float)std::log(se)) : -50.0f;
+        }
+        return true;
+    };
+
+    if (use_gpu_gather && run_pass(true))
+        return true;
+    return run_pass(false);
+}
+
 // Single-pass unconditioned teacher-forced AED log-probability scorer reusing warm c->cross_k/cross_vt.
 bool score_sequence_aed(cohere_v2_context* c, const std::vector<int32_t>& empty_prompt,
                         const std::vector<int32_t>& cand_ids, float& out_sum_lp, std::vector<float>& out_tok_lps) {
     out_sum_lp = 0.0f;
     out_tok_lps.clear();
-    if (!c || empty_prompt.empty() || !c->cross_buf || !ensure_kv(c))
+    if (!c || empty_prompt.empty())
         return false;
     const int P = (int)empty_prompt.size();
     const int N = (int)cand_ids.size();
-    const int T = P + N;
-    const int V = c->m.hp.vocab;
-    const int ctx_len = (int)c->kv_k->ne[1];
-    if (T > ctx_len)
-        return false;
-
     std::vector<int32_t> full_ids;
-    full_ids.reserve((size_t)T);
+    full_ids.reserve((size_t)(P + N));
     full_ids.insert(full_ids.end(), empty_prompt.begin(), empty_prompt.end());
     full_ids.insert(full_ids.end(), cand_ids.begin(), cand_ids.end());
 
-    graph_ctx r = new_graph(c);
-    ggml_tensor* tid = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
-    ggml_set_name(tid, "ids");
-    ggml_set_input(tid);
-    ggml_tensor* pos = ggml_new_tensor_1d(r.g, GGML_TYPE_I32, T);
-    ggml_set_name(pos, "pos");
-    ggml_set_input(pos);
-    ggml_tensor* mask = ggml_new_tensor_2d(r.g, c->flash ? GGML_TYPE_F16 : GGML_TYPE_F32, T, T);
-    ggml_set_name(mask, "mask");
-    ggml_set_input(mask);
-    ggml_tensor* y = decoder_forward(c, r.g, r.gf, tid, pos, mask, T, 0, 0, true);
-    ggml_set_name(y, "logits");
-    ggml_set_output(y);
-    ggml_build_forward_expand(r.gf, y);
-    ggml_free(r.g);
-    if (!compute(c, r.gf, "verify-aed"))
+    std::vector<int32_t> targets((size_t)(N + 1));
+    for (int i = 0; i < N; ++i)
+        targets[(size_t)i] = cand_ids[(size_t)i];
+    targets[(size_t)N] = c->m.hp.eos;
+
+    std::vector<float> row_lps;
+    if (!score_rows_aed_core(c, full_ids, 0, P - 1, targets, c->verified_gpu_gather, row_lps))
         return false;
-    set_decoder_inputs(r.gf, full_ids, 0, T);
-    if (!run(c, r.gf, "verify-aed"))
+    out_tok_lps.assign(row_lps.begin(), row_lps.begin() + N);
+    double sum = 0.0;
+    for (float lp : row_lps)
+        sum += (double)lp;
+    out_sum_lp = (float)sum;
+    return true;
+}
+
+// Suffix-only teacher-forced AED scorer reusing baseline self-KV slots [0 .. P + prefix_len - 1).
+bool score_sequence_aed_suffix(cohere_v2_context* c, const std::vector<int32_t>& empty_prompt,
+                               const std::vector<int32_t>& cand_ids, size_t prefix_len,
+                               const std::vector<float>& base_tok_lps, float& out_sum_lp,
+                               std::vector<float>& out_tok_lps) {
+    out_sum_lp = 0.0f;
+    out_tok_lps.clear();
+    if (!c || empty_prompt.empty() || prefix_len > cand_ids.size() || prefix_len > base_tok_lps.size())
+        return false;
+    const int P = (int)empty_prompt.size();
+    const int N = (int)cand_ids.size();
+    const int k = (int)prefix_len;
+    const int n_past = P + k - 1;
+    const int T = N - k + 1;
+    if (n_past < 0 || T <= 0)
         return false;
 
-    const int n_rows = N + 1; // rows [P - 1 .. P + N - 1] predict cand_ids[0..N-1] + EOS
-    std::vector<float> rows((size_t)n_rows * (size_t)V);
-    ggml_backend_tensor_get(ggml_graph_get_tensor(r.gf, "logits"), rows.data(),
-                            (size_t)(P - 1) * (size_t)V * sizeof(float), rows.size() * sizeof(float));
+    std::vector<int32_t> feed_ids;
+    feed_ids.reserve((size_t)T);
+    feed_ids.push_back(k == 0 ? empty_prompt.back() : cand_ids[(size_t)(k - 1)]);
+    feed_ids.insert(feed_ids.end(), cand_ids.begin() + k, cand_ids.end());
+
+    std::vector<int32_t> targets((size_t)T);
+    for (int i = 0; i < T; ++i)
+        targets[(size_t)i] = (k + i < N) ? cand_ids[(size_t)(k + i)] : c->m.hp.eos;
+
+    std::vector<float> row_lps;
+    if (!score_rows_aed_core(c, feed_ids, n_past, 0, targets, c->verified_gpu_gather, row_lps))
+        return false;
 
     out_tok_lps.resize((size_t)N);
     double sum = 0.0;
-    for (int i = 0; i < n_rows; ++i) {
-        const int32_t target = (i < N) ? cand_ids[(size_t)i] : c->m.hp.eos;
-        const float* row = rows.data() + (size_t)i * (size_t)V;
-        float mx = row[0];
-        for (int v = 1; v < V; ++v)
-            if (row[v] > mx)
-                mx = row[v];
-        double se = 0.0;
-        for (int v = 0; v < V; ++v)
-            se += std::exp((double)(row[v] - mx));
-        const float lp = (target >= 0 && target < V) ? (row[target] - mx - (float)std::log(se)) : -50.0f;
-        sum += (double)lp;
-        if (i < N)
-            out_tok_lps[(size_t)i] = lp;
+    for (int i = 0; i < k; ++i) {
+        out_tok_lps[(size_t)i] = base_tok_lps[(size_t)i];
+        sum += (double)base_tok_lps[(size_t)i];
     }
+    for (int i = 0; i < N - k; ++i) {
+        out_tok_lps[(size_t)(k + i)] = row_lps[(size_t)i];
+        sum += (double)row_lps[(size_t)i];
+    }
+    sum += (double)row_lps[(size_t)(T - 1)]; // final EOS logprob
     out_sum_lp = (float)sum;
     return true;
 }
@@ -2968,6 +3094,24 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
         c->step_cache.width = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("CRISPASR_COHERE_V2_BATCH"); v && *v)
         c->batch = std::max(1, std::atoi(v));
+    c->verified_prefix_reuse = env_or("CRISPASR_COHERE_V2_VERIFIED_PREFIX_REUSE", true);
+    c->verified_gpu_gather = env_or("CRISPASR_COHERE_V2_VERIFIED_GPU_GATHER", true);
+    if (const char* vp = std::getenv("CRISPASR_COHERE_V2_VERIFIED_PRESET"); vp && *vp) {
+        std::string s(vp);
+        for (char& ch : s)
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (char)(ch + 32);
+        if (s == "balanced" || s == "1")
+            c->verified_preset = COHERE_V2_VERIFIED_BALANCED;
+        else if (s == "legacy" || s == "vp4" || s == "vp4.1" || s == "2")
+            c->verified_preset = COHERE_V2_VERIFIED_LEGACY;
+        else if (s == "strict" || s == "0")
+            c->verified_preset = COHERE_V2_VERIFIED_STRICT;
+        else {
+            fprintf(stderr, "%s: unknown CRISPASR_COHERE_V2_VERIFIED_PRESET='%s', falling back to strict\n", kTag, vp);
+            c->verified_preset = COHERE_V2_VERIFIED_STRICT;
+        }
+    }
     if (!load(c->m, path, c->backend)) {
         fprintf(stderr, "%s: failed to load '%s'\n", kTag, path);
         cohere_v2_free(c);
@@ -3328,6 +3472,16 @@ extern "C" void cohere_v2_set_frequency_penalty(struct cohere_v2_context* c, flo
         c->frequency_penalty = penalty > 0.0f ? penalty : 0.0f;
 }
 
+extern "C" bool cohere_v2_set_verified_preset(struct cohere_v2_context* c, int32_t preset) {
+    if (!c)
+        return false;
+    if (preset != COHERE_V2_VERIFIED_STRICT && preset != COHERE_V2_VERIFIED_BALANCED &&
+        preset != COHERE_V2_VERIFIED_LEGACY)
+        return false;
+    c->verified_preset = preset;
+    return true;
+}
+
 extern "C" bool cohere_v2_is_supported_language(struct cohere_v2_context* c, const char* language) {
     if (!language || !*language || !strcmp(language, "auto"))
         return true;
@@ -3576,8 +3730,10 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
                     decode_scratch v_guard{c};
                     if (!ensure_kv(c) || !prepare_cross(c, st.enc.data(), st.T_enc))
                         return nullptr;
+                    float greedy_eos_lp = 0.0f;
+                    bool greedy_ended_eos = false;
                     if (!greedy(c, st.enc.data(), st.T_enc, empty_prompt, c->params.max_new_tokens, st.ids, &st.lp,
-                                nullptr, true))
+                                nullptr, true, &greedy_eos_lp, &greedy_ended_eos))
                         return nullptr;
                     if (!excessive_repetition(st.ids)) {
                         const std::string base_text = detok(c->m, st.ids);
@@ -3599,6 +3755,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
                                 }
                             }
                             cohere_v2_verified::VerifiedConfig vcfg;
+                            vcfg.preset = (cohere_v2_verified::VerifiedPreset)c->verified_preset;
                             if (c->spotter->params.verified_max_prompt_terms > 0)
                                 vcfg.max_prompt_terms = c->spotter->params.verified_max_prompt_terms;
                             if (c->spotter->params.verified_max_prompt_tokens > 0)
@@ -3627,6 +3784,20 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
                                                 std::vector<float>& tok_lps) {
                                 return score_sequence_aed(c, empty_prompt, cand_ids, sum_lp, tok_lps);
                             };
+                            if (c->verified_prefix_reuse) {
+                                vcb.score_aed_suffix = [&](const std::vector<int32_t>& cand_ids, size_t prefix_len,
+                                                           const std::vector<float>& base_lps, float& sum_lp,
+                                                           std::vector<float>& tok_lps) {
+                                    return score_sequence_aed_suffix(c, empty_prompt, cand_ids, prefix_len, base_lps,
+                                                                     sum_lp, tok_lps);
+                                };
+                            }
+                            vcb.greedy_base_ids = &st.ids;
+                            vcb.greedy_base_lps = &st.lp;
+                            vcb.greedy_ended_eos = greedy_ended_eos;
+                            vcb.greedy_eos_lp = greedy_eos_lp;
+                            vcb.greedy_kv_valid = (c->params.beam_size <= 1 && c->kstep <= 1 && !c->kpipe &&
+                                                   c->hotword_trie.empty() && c->frequency_penalty == 0.0f);
                             vcb.encode_ctc = [&](const std::string& txt) {
                                 return spot_use_rec ? encode_aed_ctc_labels_internal(c->m, txt)
                                                     : encode_ctc_labels_internal(c->m, txt, lang.c_str());
