@@ -77,7 +77,7 @@ $env:CRISPASR_COHERE_V2_SPOT_PRINT = "1"
   -l en -nt -f audio.wav
 ```
 
-When a model contains the embedded Layer-18 `rec_ctc` head and `CRISPASR_COHERE_V2_GLOSSARY` is set, **`vp5` verified precision (`strict` preset) is active automatically**. Set `CRISPASR_COHERE_V2_VERIFIED_PRESET=balanced` for higher entity recall (`91.7%` Entity Acc / `71.1%` TSR on Voice Arena Entity ASR while keeping `0` harm across the 874-clip precision gate).
+When a model contains the embedded Layer-18 `rec_ctc` head and `CRISPASR_COHERE_V2_GLOSSARY` is set, **`vp5` verified precision (`strict` preset) is active automatically**. Set `CRISPASR_COHERE_V2_VERIFIED_PRESET=balanced` for higher entity recall (`91.7%` Entity Acc / `71.1%` TSR on Voice Arena Entity ASR `local`, while keeping `0` harm across all `893` precision-gate clips).
 
 ---
 
