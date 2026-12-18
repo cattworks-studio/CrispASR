@@ -211,8 +211,11 @@ def main():
                     help="write fused attn.qkv / ff*.gate_up tensors (one matmul each; the runtime reads both "
                          "layouts). Off by default: measured ~5%% slower on CPU (1 thread, Nano F16), GPU untested")
     ap.add_argument("--name", default=None, help="general.name (default: derived from the model size)")
-    # KIITA_CONTEXT_PROMPT_PATCH_V1
-    ap.add_argument("--lora-adapter", default=None, help="Optional Kiita LoRA adapter dir (adapter.safetensors + adapter_config.json) to merge in f32.")
+    # KIITA_CONTEXT_PROMPT_PATCH_V1 / KIITA_GATED_LORA_PATCH_V6
+    lora_grp = ap.add_mutually_exclusive_group()
+    lora_grp.add_argument("--lora-adapter", default=None, help="Optional Kiita LoRA adapter dir (adapter.safetensors + adapter_config.json) to merge in f32.")
+    lora_grp.add_argument("--embed-lora-adapter", default=None, help="Optional decoder-only Kiita LoRA adapter dir to embed unmerged for runtime context gating (0.00 pp empty-context drift).")
+    ap.add_argument("--embed-lora-type", choices=["f16", "f32"], default="f16", help="Storage dtype for --embed-lora-adapter factors (default: f16).")
     ap.add_argument("--no-word-boundary", action="store_true", help="Omit 10 ms word-boundary head (wb.*, saves ~6 MB).")
     ap.add_argument("--no-ctc", action="store_true", help="Omit Layer-8 CTC head (ctc.*, saves ~23-46 MB).")
     # KIITA_REC_CTC_PATCH_V3
@@ -581,6 +584,74 @@ def main():
         print(f"  {'rec_ctc.bias':44s} {str(list(rb_arr.shape)):22s} F32")
         rfp.close()
         print(f"Embedded RecognitionCtcHead (layer={rec_layer}, classes={rec_vocab}, blank={rec_blank}) from {rd}")
+
+    if args.embed_lora_adapter:
+        ad = args.embed_lora_adapter
+        with open(os.path.join(ad, "adapter_config.json"), encoding="utf-8") as af:
+            acfg = json.load(af)
+        dr = int(acfg.get("decoder_rank") or acfg.get("rank") or 0)
+        da = float(acfg.get("decoder_alpha") or acfg.get("alpha") or (2.0 * dr))
+        if dr <= 0 or not np.isfinite(da) or da <= 0.0:
+            sys.exit(f"ERROR: invalid embedded LoRA config rank={dr}, alpha={da} in {ad}")
+        ah, _, amm, aoff, afp = open_safetensors(os.path.join(ad, "adapter.safetensors"))
+        a_keys = sorted(k for k in ah if k.endswith(".lora_a"))
+        b_keys = sorted(k for k in ah if k.endswith(".lora_b"))
+        other_keys = [k for k in ah if not (k.endswith(".lora_a") or k.endswith(".lora_b"))]
+        if other_keys:
+            sys.exit(f"ERROR: unexpected non-LoRA keys in {ad}: {other_keys[:8]}")
+        a_pfxs = [k[:-len(".lora_a")] for k in a_keys]
+        b_pfxs = [k[:-len(".lora_b")] for k in b_keys]
+        if a_pfxs != b_pfxs or not a_pfxs:
+            sys.exit(f"ERROR: mismatched or empty LoRA A/B pairs in {ad}")
+        q_dim = dec_heads * dec_hd
+        kv_dim = dec_kv_heads * dec_hd
+        ffn_dim = dcfg["intermediate_size"]
+        def _map_embed_lora(prefix):
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.self_attn\.([qkvo])_proj", prefix)
+            if m:
+                li, p = int(m.group(1)), m.group(2)
+                dims = {"q": (dec_d, q_dim), "k": (dec_d, kv_dim), "v": (dec_d, kv_dim), "o": (q_dim, dec_d)}[p]
+                return li, f"dec.blk.{li}.attn_{p}", dims
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.encoder_attn\.([qkvo])_proj", prefix)
+            if m:
+                li, p = int(m.group(1)), m.group(2)
+                dims = {"q": (dec_d, q_dim), "k": (dec_d, q_dim), "v": (dec_d, q_dim), "o": (q_dim, dec_d)}[p]
+                return li, f"dec.blk.{li}.cross_{p}", dims
+            m = re.fullmatch(r"decoder\.layers\.(\d+)\.mlp\.(gate|up|down)_proj", prefix)
+            if m:
+                li, p = int(m.group(1)), m.group(2)
+                dims = {"gate": (dec_d, ffn_dim), "up": (dec_d, ffn_dim), "down": (ffn_dim, dec_d)}[p]
+                return li, f"dec.blk.{li}.ffn_{p}", dims
+            sys.exit(f"ERROR: --embed-lora-adapter supports decoder-only projections, got {prefix!r}")
+        w.add_uint32(f"{KP}.lora.version", 1)
+        w.add_uint32(f"{KP}.lora.rank", dr)
+        w.add_float32(f"{KP}.lora.alpha", da)
+        embedded_count = 0
+        for pfx in a_pfxs:
+            li, gname, (d_in, d_out) = _map_embed_lora(pfx)
+            if not (0 <= li < n_dec):
+                sys.exit(f"ERROR: LoRA layer index {li} out of range [0, {n_dec}) for {pfx!r}")
+            la = load_raw(ah, amm, aoff, f"{pfx}.lora_a")
+            lb = load_raw(ah, amm, aoff, f"{pfx}.lora_b")
+            if la.shape != (dr, d_in) or lb.shape != (d_out, dr):
+                sys.exit(f"ERROR: LoRA shape mismatch for {pfx!r}: A={la.shape} B={lb.shape}, expected ({dr},{d_in}) & ({d_out},{dr})")
+            if not (np.isfinite(la).all() and np.isfinite(lb).all()):
+                sys.exit(f"ERROR: non-finite values in LoRA {pfx!r}")
+            for suf, arr in (("lora_a", la), ("lora_b", lb)):
+                tname = f"{gname}.{suf}"
+                if args.embed_lora_type == "f32":
+                    w.add_tensor(tname, np.ascontiguousarray(arr, dtype=np.float32))
+                    dt = "F32"
+                else:
+                    amax = float(np.abs(arr).max()) if arr.size else 0.0
+                    if amax > F16_MAX:
+                        sys.exit(f"ERROR: LoRA tensor {tname} overflows F16 (max|x|={amax}); use --embed-lora-type f32")
+                    w.add_tensor(tname, np.ascontiguousarray(arr, dtype=np.float16))
+                    dt = "F16"
+                print(f"  {tname:44s} {str(list(arr.shape)):22s} {dt}")
+            embedded_count += 1
+        afp.close()
+        print(f"Embedded context-gated LoRA ({embedded_count} decoder pairs, rank={dr}, alpha={da}, type={args.embed_lora_type}) from {ad}")
 
     if lora_deltas:
         unapplied = sorted(set(lora_deltas) - lora_applied)

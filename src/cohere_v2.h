@@ -257,6 +257,11 @@ COHERE_V2_API bool cohere_v2_set_verified_preset(struct cohere_v2_context* ctx, 
 COHERE_V2_API float cohere_v2_verified_similarity(const char* a, const char* b, const char* language);
 COHERE_V2_API bool cohere_v2_is_ortho_variant(const char* canonical, const char* surface);
 
+// KIITA_GATED_LORA_PATCH_V6
+COHERE_V2_API bool cohere_v2_has_embedded_lora(const struct cohere_v2_context* ctx);
+COHERE_V2_API int cohere_v2_embedded_lora_rank(const struct cohere_v2_context* ctx);
+COHERE_V2_API float cohere_v2_embedded_lora_scale(const struct cohere_v2_context* ctx);
+
 #ifdef __cplusplus
 }
 #endif

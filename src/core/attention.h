@@ -755,6 +755,18 @@ inline void use_view_kv(KvSelfAttnParams& p, bool on) {
 // caller emits one fused tensor instead of three). Algebraically
 // identical to per-projection bias adds; one ggml_add op instead of
 // three.
+struct KvSelfAttnLora {
+    ggml_tensor* q_a = nullptr;
+    ggml_tensor* q_b = nullptr;
+    ggml_tensor* k_a = nullptr;
+    ggml_tensor* k_b = nullptr;
+    ggml_tensor* v_a = nullptr;
+    ggml_tensor* v_b = nullptr;
+    ggml_tensor* o_a = nullptr;
+    ggml_tensor* o_b = nullptr;
+    float scale = 0.0f;
+};
+
 static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggml_tensor* x, ggml_tensor* q_w,
                                         ggml_tensor* k_w, ggml_tensor* v_w, ggml_tensor* o_w, ggml_tensor* q_norm_w,
                                         ggml_tensor* k_norm_w, ggml_tensor* positions, ggml_tensor* causal_mask,
@@ -762,7 +774,8 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
                                         const KvSelfAttnParams& p, ggml_tensor* qkv_w = nullptr, int fixed_kv_len = 0,
                                         ggml_tensor* kv_indices = nullptr, ggml_tensor* q_b = nullptr,
                                         ggml_tensor* k_b = nullptr, ggml_tensor* v_b = nullptr,
-                                        ggml_tensor* o_b = nullptr, ggml_tensor* qkv_b = nullptr) {
+                                        ggml_tensor* o_b = nullptr, ggml_tensor* qkv_b = nullptr,
+                                        const KvSelfAttnLora* lora = nullptr) {
     const int hd = p.head_dim;
     const int n_q = p.n_heads;
     const int n_kv = p.n_kv_heads;
@@ -819,6 +832,19 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
         K = ggml_add(ctx0, K, k_b);
     if (v_b)
         V = ggml_add(ctx0, V, v_b);
+
+    auto apply_lora = [&](ggml_tensor* base, ggml_tensor* in, ggml_tensor* la, ggml_tensor* lb) {
+        if (!la || !lb)
+            return base;
+        ggml_tensor* low = ggml_mul_mat(ctx0, la, in);
+        ggml_tensor* dlt = ggml_mul_mat(ctx0, lb, low);
+        return ggml_add(ctx0, base, ggml_scale(ctx0, dlt, lora->scale));
+    };
+    if (lora && lora->scale != 0.0f) {
+        Q = apply_lora(Q, x, lora->q_a, lora->q_b);
+        K = apply_lora(K, x, lora->k_a, lora->k_b);
+        V = apply_lora(V, x, lora->v_a, lora->v_b);
+    }
 
     Q = ggml_reshape_3d(ctx0, Q, hd, n_q, T);
     K = ggml_reshape_3d(ctx0, K, hd, n_kv, T);
@@ -1077,6 +1103,8 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     ggml_tensor* out = ggml_mul_mat(ctx0, o_w, attn);
     if (o_b)
         out = ggml_add(ctx0, out, o_b);
+    if (lora && lora->scale != 0.0f)
+        out = apply_lora(out, attn, lora->o_a, lora->o_b);
     return out;
 }
 

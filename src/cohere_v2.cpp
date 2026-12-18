@@ -83,11 +83,23 @@ struct enc_layer {
     ggml_tensor *ff2_norm, *ff2_gate_w, *ff2_gate_b, *ff2_up_w, *ff2_up_b, *ff2_down_w, *ff2_down_b;
 };
 
+struct lora_pair {
+    ggml_tensor* a = nullptr; // [d_in, r]
+    ggml_tensor* b = nullptr; // [r, d_out]
+};
+
+struct dec_lora {
+    lora_pair q, k, v, o;
+    lora_pair cq, ck, cv, co;
+    lora_pair gate, up, down;
+};
+
 struct dec_layer {
     ggml_tensor *attn_norm, *q_w, *k_w, *v_w, *o_w, *q_norm, *k_norm;
     ggml_tensor *qkv_w = nullptr, *gate_up_w = nullptr; // fused layout
     ggml_tensor *cross_norm, *cq_w, *ck_w, *cv_w, *co_w, *cq_norm, *ck_norm;
     ggml_tensor *ffn_norm, *gate_w, *up_w, *down_w;
+    dec_lora lora;
 };
 
 struct model {
@@ -120,6 +132,15 @@ struct model {
         ggml_tensor *norm_w, *norm_b, *conv_w, *conv_b, *pw_w, *pw_b;
     };
     std::vector<wb_block> wb_blocks;
+    // KIITA_GATED_LORA_PATCH_V6: optional context-gated embedded decoder LoRA
+    uint32_t lora_version = 0;
+    uint32_t lora_rank = 0;
+    float lora_scale = 0.0f;
+    int n_lora_pairs = 0;
+    bool has_embedded_lora = false;
+    bool has_cross_kv_lora = false;
+    int32_t startofcontext_id = -1;
+    int32_t startoftranscript_id = -1;
 };
 
 } // namespace
@@ -141,6 +162,12 @@ struct cohere_v2_context {
     ggml_backend_buffer_t cross_buf = nullptr;
     std::vector<ggml_tensor*> cross_k, cross_vt; // per layer: K (hd, T_enc, H), V^T (T_enc, hd, H)
     int cross_T = 0;
+    // KIITA_GATED_LORA_PATCH_V6: lazy prompted cross K/V cache (allocated only when active_lora && has_cross_kv_lora)
+    bool active_lora = false;
+    ggml_context* cross_lora_ctx = nullptr;
+    ggml_backend_buffer_t cross_lora_buf = nullptr;
+    std::vector<ggml_tensor*> cross_lora_k, cross_lora_vt;
+    int cross_lora_T = 0;
     bool trim = false; // discard reusable scheduler arenas and self KV between transcriptions
     // options (env, read at init): decoder graph reuse, flash attention, F16 cross K/V
     bool graph_cache = false, flash = false, cross_f16 = false;
@@ -204,6 +231,7 @@ struct cohere_v2_context {
     int32_t verified_preset = COHERE_V2_VERIFIED_STRICT;
     bool verified_prefix_reuse = true;
     bool verified_gpu_gather = true;
+    bool verified_lora_scorer = false;
     float frequency_penalty = 0.0f; // greedy: subtracted per earlier occurrence in the chunk; 0 = off
     int chunk_s = 0;                // caller's chunk length; 0 = the model's
     struct {
@@ -388,6 +416,29 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
     m.modes = core_gguf::kv_str_array(g, key("transcript_modes").c_str());
     m.prompt_template = core_gguf::kv_str_array(g, key("prompt_template").c_str());
     m.auto_lang_token = core_gguf::kv_str(g, key("auto_language_token").c_str(), "<|unklang|>");
+    // KIITA_GATED_LORA_PATCH_V6: optional context-gated embedded decoder LoRA metadata
+    bool lora_meta_present = false;
+    float lora_alpha = 0.0f;
+    {
+        auto find_lora_key = [&](const char* suffix) -> std::string {
+            const std::string primary = key(suffix);
+            if (gguf_find_key(g, primary.c_str()) >= 0)
+                return primary;
+            const std::string alt = std::string("cohere_v2.") + suffix;
+            if (gguf_find_key(g, alt.c_str()) >= 0)
+                return alt;
+            return {};
+        };
+        const std::string kv_ver = find_lora_key("lora.version");
+        const std::string kv_rank = find_lora_key("lora.rank");
+        const std::string kv_alpha = find_lora_key("lora.alpha");
+        if (!kv_ver.empty() || !kv_rank.empty() || !kv_alpha.empty()) {
+            lora_meta_present = true;
+            m.lora_version = kv_ver.empty() ? 0u : core_gguf::kv_u32(g, kv_ver.c_str(), 0u);
+            m.lora_rank = kv_rank.empty() ? 0u : core_gguf::kv_u32(g, kv_rank.c_str(), 0u);
+            lora_alpha = kv_alpha.empty() ? 0.0f : core_gguf::kv_f32(g, kv_alpha.c_str(), 0.0f);
+        }
+    }
     core_gguf::free_metadata(g);
     if ((int)m.vocab.size() != hp.vocab || m.prompt_template.empty()) {
         fprintf(stderr, "%s: bad tokenizer/prompt metadata (vocab %zu, template %zu)\n", kTag, m.vocab.size(),
@@ -399,6 +450,10 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
         if (i >= m.spm_vocab_types.size() || m.spm_vocab_types[i] != 3) // special tokens are never BPE output
             m.spm_tok2id.emplace(m.vocab[i], (int32_t)i);
     }
+    if (auto it = m.tok2id.find("<|startofcontext|>"); it != m.tok2id.end())
+        m.startofcontext_id = (int32_t)it->second;
+    if (auto it = m.tok2id.find("<|startoftranscript|>"); it != m.tok2id.end())
+        m.startoftranscript_id = (int32_t)it->second;
 
     // CPU: weights used only as src[0] of a 2-D mul_mat with an F32 activation go to ggml's repack
     // buffer type (interleaved layouts with faster GEMM kernels; on x86 for Q4_0/Q4_K). Everything
@@ -546,6 +601,88 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
         L.gate_w = L.gate_up_w ? nullptr : req(m, p + "ffn_gate.weight");
         L.up_w = L.gate_up_w ? nullptr : req(m, p + "ffn_up.weight");
         L.down_w = req(m, p + "ffn_down.weight");
+    }
+    // KIITA_GATED_LORA_PATCH_V6: bind and strictly validate optional embedded decoder LoRA factors
+    {
+        auto ends_with = [](const std::string& s, const char* suf) {
+            const size_t l = std::strlen(suf);
+            return s.size() >= l && s.compare(s.size() - l, l, suf) == 0;
+        };
+        int total_lora_tensors = 0;
+        for (const auto& kv : m.tensors) {
+            if (ends_with(kv.first, ".lora_a") || ends_with(kv.first, ".lora_b"))
+                total_lora_tensors++;
+        }
+        if (lora_meta_present || total_lora_tensors > 0) {
+            if (!lora_meta_present || m.lora_version != 1u || m.lora_rank == 0u ||
+                !(lora_alpha > 0.0f && std::isfinite(lora_alpha))) {
+                fprintf(stderr, "%s: invalid embedded LoRA metadata (present=%d version=%u rank=%u alpha=%g)\n", kTag,
+                        lora_meta_present ? 1 : 0, m.lora_version, m.lora_rank, lora_alpha);
+                return false;
+            }
+            m.lora_scale = lora_alpha / (float)m.lora_rank;
+            const int64_t r = (int64_t)m.lora_rank;
+            const int64_t d_dec = hp.dec_d;
+            const int64_t q_dim = (int64_t)hp.dec_heads * hp.dec_hd;
+            const int64_t kv_dim = (int64_t)hp.dec_kv_heads * hp.dec_hd;
+            const int64_t ffn_dim = hp.dec_ffn;
+            int matched_tensors = 0;
+            int n_pairs = 0;
+            bool has_ckv = false;
+            auto bind_pair = [&](const std::string& base_name, lora_pair& dst, int64_t d_in, int64_t d_out,
+                                 bool is_cross_kv) -> bool {
+                ggml_tensor* ta = core_gguf::try_get(m.tensors, (base_name + ".lora_a").c_str());
+                ggml_tensor* tb = core_gguf::try_get(m.tensors, (base_name + ".lora_b").c_str());
+                if (!ta && !tb)
+                    return true;
+                if (!ta || !tb) {
+                    fprintf(stderr, "%s: incomplete LoRA pair for '%s'\n", kTag, base_name.c_str());
+                    return false;
+                }
+                auto ok_type = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_F32; };
+                if (ggml_n_dims(ta) != 2 || ggml_n_dims(tb) != 2 || !ok_type(ta->type) || !ok_type(tb->type) ||
+                    ta->ne[0] != d_in || ta->ne[1] != r || tb->ne[0] != r || tb->ne[1] != d_out) {
+                    fprintf(stderr,
+                            "%s: invalid LoRA factor '%s' (A=[%lld,%lld] %s, B=[%lld,%lld] %s; expected [%lld,%lld] & "
+                            "[%lld,%lld] F16/F32)\n",
+                            kTag, base_name.c_str(), (long long)ta->ne[0], (long long)ta->ne[1],
+                            ggml_type_name(ta->type), (long long)tb->ne[0], (long long)tb->ne[1],
+                            ggml_type_name(tb->type), (long long)d_in, (long long)r, (long long)r, (long long)d_out);
+                    return false;
+                }
+                dst.a = ta;
+                dst.b = tb;
+                matched_tensors += 2;
+                n_pairs++;
+                if (is_cross_kv)
+                    has_ckv = true;
+                return true;
+            };
+            for (int i = 0; i < hp.dec_layers; i++) {
+                const std::string p = "dec.blk." + std::to_string(i) + ".";
+                auto& dl = m.dec[i].lora;
+                if (!bind_pair(p + "attn_q", dl.q, d_dec, q_dim, false) ||
+                    !bind_pair(p + "attn_k", dl.k, d_dec, kv_dim, false) ||
+                    !bind_pair(p + "attn_v", dl.v, d_dec, kv_dim, false) ||
+                    !bind_pair(p + "attn_o", dl.o, q_dim, d_dec, false) ||
+                    !bind_pair(p + "cross_q", dl.cq, d_dec, q_dim, false) ||
+                    !bind_pair(p + "cross_k", dl.ck, d_dec, q_dim, true) ||
+                    !bind_pair(p + "cross_v", dl.cv, d_dec, q_dim, true) ||
+                    !bind_pair(p + "cross_o", dl.co, q_dim, d_dec, false) ||
+                    !bind_pair(p + "ffn_gate", dl.gate, d_dec, ffn_dim, false) ||
+                    !bind_pair(p + "ffn_up", dl.up, d_dec, ffn_dim, false) ||
+                    !bind_pair(p + "ffn_down", dl.down, ffn_dim, d_dec, false))
+                    return false;
+            }
+            if (n_pairs == 0 || matched_tensors != total_lora_tensors) {
+                fprintf(stderr, "%s: unexpected or empty embedded LoRA tensors (matched=%d, total=%d)\n", kTag,
+                        matched_tensors, total_lora_tensors);
+                return false;
+            }
+            m.n_lora_pairs = n_pairs;
+            m.has_cross_kv_lora = has_ckv;
+            m.has_embedded_lora = true;
+        }
     }
     fold_batchnorm(m);
     return true;
@@ -981,9 +1118,38 @@ std::vector<float> run_linear(cohere_v2_context* c, const float* enc, int T_enc,
 
 // ---- decoder ---------------------------------------------------------------
 
-void free_cross(cohere_v2_context* c) {
-    // Every cached decoder graph references this chunk's cross tensors. Retire
-    // them together, before freeing their storage or starting the next encoder.
+// KIITA_GATED_LORA_PATCH_V6
+ggml_tensor* add_lora(ggml_context* g, ggml_tensor* base, ggml_tensor* x, const lora_pair& p, float scale) {
+    if (!p.a || !p.b || scale == 0.0f)
+        return base;
+    ggml_tensor* low = mm32(g, p.a, x);
+    ggml_tensor* delta = mm32(g, p.b, low);
+    return ggml_add(g, base, ggml_scale(g, delta, scale));
+}
+
+bool prompt_has_context(const model& m, const std::vector<int32_t>& prompt) {
+    if (!m.has_embedded_lora || m.startofcontext_id < 0 || m.startoftranscript_id < 0)
+        return false;
+    size_t i_ctx = std::string::npos;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        if (prompt[i] == m.startofcontext_id) {
+            i_ctx = i;
+            break;
+        }
+    }
+    if (i_ctx == std::string::npos)
+        return false;
+    for (size_t j = i_ctx + 1; j < prompt.size(); ++j) {
+        if (prompt[j] == m.startoftranscript_id)
+            return (j - i_ctx) > 1;
+    }
+    return false;
+}
+
+void invalidate_dec_graphs(cohere_v2_context* c) {
+    // Drain any async GPU work (e.g. kpipe) before retiring cached graphs.
+    if (c->backend && (c->kpipe || c->step_cache.enabled || c->kstep_cache.enabled || c->dec_cache.gf))
+        ggml_backend_synchronize(c->backend);
     c->step_cache.clear();
     c->kstep_cache.clear();
     for (auto& row : c->kpipe_cache)
@@ -995,6 +1161,43 @@ void free_cross(cohere_v2_context* c) {
         dc.g = nullptr;
         dc.gf = nullptr;
     }
+}
+
+void set_active_lora(cohere_v2_context* c, bool enable) {
+    const bool next = enable && c->m.has_embedded_lora;
+    if (c->active_lora == next)
+        return;
+    invalidate_dec_graphs(c);
+    c->active_lora = next;
+}
+
+struct scoped_lora_mode {
+    cohere_v2_context* c;
+    bool prev;
+    scoped_lora_mode(cohere_v2_context* ctx, bool enable) : c(ctx), prev(ctx->active_lora) {
+        set_active_lora(c, enable);
+    }
+    ~scoped_lora_mode() {
+        set_active_lora(c, prev);
+    }
+};
+
+void free_cross_lora(cohere_v2_context* c) {
+    if (c->cross_lora_buf)
+        ggml_backend_buffer_free(c->cross_lora_buf);
+    if (c->cross_lora_ctx)
+        ggml_free(c->cross_lora_ctx);
+    c->cross_lora_buf = nullptr;
+    c->cross_lora_ctx = nullptr;
+    c->cross_lora_k.clear();
+    c->cross_lora_vt.clear();
+    c->cross_lora_T = 0;
+}
+
+void free_cross(cohere_v2_context* c) {
+    // Every cached decoder graph references this chunk's cross tensors. Retire
+    // them together, before freeing their storage or starting the next encoder.
+    invalidate_dec_graphs(c);
     if (c->cross_buf)
         ggml_backend_buffer_free(c->cross_buf);
     if (c->cross_ctx)
@@ -1004,6 +1207,7 @@ void free_cross(cohere_v2_context* c) {
     c->cross_k.clear();
     c->cross_vt.clear();
     c->cross_T = 0;
+    free_cross_lora(c);
 }
 
 void free_kv(cohere_v2_context* c) {
@@ -1037,25 +1241,51 @@ bool ensure_kv(cohere_v2_context* c) {
 }
 
 // Bridge + per-layer cross K (k_norm applied) and V^T, kept for the whole utterance.
-bool prepare_cross(cohere_v2_context* c, const float* enc, int T_enc) {
+// When for_lora == true, populates the lazy prompted cross cache without disturbing baseline cross_k/vt.
+bool prepare_cross(cohere_v2_context* c, const float* enc, int T_enc, bool for_lora = false) {
     const auto& hp = c->m.hp;
     const int L = hp.dec_layers, H = hp.dec_heads, hd = hp.dec_hd;
+    const bool apply_lora = for_lora && c->m.has_embedded_lora && c->m.has_cross_kv_lora;
+    ggml_context*& dst_ctx = apply_lora ? c->cross_lora_ctx : c->cross_ctx;
+    ggml_backend_buffer_t& dst_buf = apply_lora ? c->cross_lora_buf : c->cross_buf;
+    std::vector<ggml_tensor*>& dst_k = apply_lora ? c->cross_lora_k : c->cross_k;
+    std::vector<ggml_tensor*>& dst_vt = apply_lora ? c->cross_lora_vt : c->cross_vt;
+    int& dst_T = apply_lora ? c->cross_lora_T : c->cross_T;
+
+    if (dst_buf || dst_ctx) {
+        invalidate_dec_graphs(c);
+        if (dst_buf)
+            ggml_backend_buffer_free(dst_buf);
+        if (dst_ctx)
+            ggml_free(dst_ctx);
+        dst_buf = nullptr;
+        dst_ctx = nullptr;
+        dst_k.clear();
+        dst_vt.clear();
+        dst_T = 0;
+    }
+
     ggml_init_params ip = {(size_t)(2 * L + 1) * ggml_tensor_overhead(), nullptr, true};
-    c->cross_ctx = ggml_init(ip);
-    if (!c->cross_ctx)
+    dst_ctx = ggml_init(ip);
+    if (!dst_ctx)
         return false;
     // F32 by default; F16 halves the memory / bandwidth (CRISPASR_COHERE_V2_CROSS_F16=1). With flash
     // attention V is kept as (hd, T_enc, H) for the kernel, otherwise transposed for the eager mul_mat.
     const ggml_type ct = c->cross_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     for (int i = 0; i < L; i++) {
-        c->cross_k.push_back(ggml_new_tensor_3d(c->cross_ctx, ct, hd, T_enc, H));
-        c->cross_vt.push_back(c->flash ? ggml_new_tensor_3d(c->cross_ctx, ct, hd, T_enc, H)
-                                       : ggml_new_tensor_3d(c->cross_ctx, ct, T_enc, hd, H));
+        dst_k.push_back(ggml_new_tensor_3d(dst_ctx, ct, hd, T_enc, H));
+        dst_vt.push_back(c->flash ? ggml_new_tensor_3d(dst_ctx, ct, hd, T_enc, H)
+                                  : ggml_new_tensor_3d(dst_ctx, ct, T_enc, hd, H));
     }
-    c->cross_buf = ggml_backend_alloc_ctx_tensors(c->cross_ctx, c->backend);
-    if (!c->cross_buf)
+    dst_buf = ggml_backend_alloc_ctx_tensors(dst_ctx, c->backend);
+    if (!dst_buf) {
+        ggml_free(dst_ctx);
+        dst_ctx = nullptr;
+        dst_k.clear();
+        dst_vt.clear();
         return false;
-    c->cross_T = T_enc;
+    }
+    dst_T = T_enc;
 
     graph_ctx r = new_graph(c);
     ggml_context* g = r.g;
@@ -1065,27 +1295,37 @@ bool prepare_cross(cohere_v2_context* c, const float* enc, int T_enc) {
     ggml_tensor* mem = ggml_mul_mat(g, c->m.bridge_w, e); // (d_dec, T_enc)
     for (int i = 0; i < L; i++) {
         const auto& D = c->m.dec[i];
-        ggml_tensor* k = rms(g, ggml_reshape_3d(g, ggml_mul_mat(g, D.ck_w, mem), hd, H, T_enc), D.ck_norm, hp.dec_eps);
-        ggml_tensor* v = ggml_reshape_3d(g, ggml_mul_mat(g, D.cv_w, mem), hd, H, T_enc);
+        ggml_tensor* k_lin = ggml_mul_mat(g, D.ck_w, mem);
+        ggml_tensor* v_lin = ggml_mul_mat(g, D.cv_w, mem);
+        if (apply_lora) {
+            k_lin = add_lora(g, k_lin, mem, D.lora.ck, c->m.lora_scale);
+            v_lin = add_lora(g, v_lin, mem, D.lora.cv, c->m.lora_scale);
+        }
+        ggml_tensor* k = rms(g, ggml_reshape_3d(g, k_lin, hd, H, T_enc), D.ck_norm, hp.dec_eps);
+        ggml_tensor* v = ggml_reshape_3d(g, v_lin, hd, H, T_enc);
         ggml_build_forward_expand(
-            r.gf, core_sched_prof::section(ggml_cpy(g, ggml_permute(g, k, 0, 2, 1, 3), c->cross_k[i]), "cross.k"));
+            r.gf, core_sched_prof::section(ggml_cpy(g, ggml_permute(g, k, 0, 2, 1, 3), dst_k[i]), "cross.k"));
         ggml_build_forward_expand(
             r.gf,
             core_sched_prof::section(
-                ggml_cpy(g, c->flash ? ggml_permute(g, v, 0, 2, 1, 3) : ggml_permute(g, v, 1, 2, 0, 3), c->cross_vt[i]),
+                ggml_cpy(g, c->flash ? ggml_permute(g, v, 0, 2, 1, 3) : ggml_permute(g, v, 1, 2, 0, 3), dst_vt[i]),
                 "cross.v"));
     }
     ggml_free(g);
-    if (!compute(c, r.gf, "cross-kv"))
+    if (!compute(c, r.gf, apply_lora ? "cross-kv-lora" : "cross-kv"))
         return false;
     ggml_backend_tensor_set(ggml_graph_get_tensor(r.gf, "enc"), enc, 0, (size_t)hp.enc_d * T_enc * sizeof(float));
-    return run(c, r.gf, "cross-kv");
+    return run(c, r.gf, apply_lora ? "cross-kv-lora" : "cross-kv");
 }
 
 ggml_tensor* cross_attend(cohere_v2_context* c, ggml_context* g, ggml_tensor* q, int il) {
+    const bool use_lora_cross = c->active_lora && c->m.has_cross_kv_lora;
+    GGML_ASSERT(!use_lora_cross || (il < (int)c->cross_lora_k.size() && c->cross_lora_k[il] != nullptr));
+    ggml_tensor* ck = use_lora_cross ? c->cross_lora_k[il] : c->cross_k[il];
+    ggml_tensor* cvt = use_lora_cross ? c->cross_lora_vt[il] : c->cross_vt[il];
     const float scale = 1.0f / std::sqrt((float)c->m.hp.dec_hd);
-    return c->flash ? attend_flash(g, q, c->cross_k[il], c->cross_vt[il], nullptr, scale)
-                    : attend(g, q, c->cross_k[il], c->cross_vt[il], nullptr, scale);
+    return c->flash ? attend_flash(g, q, ck, cvt, nullptr, scale)
+                    : attend(g, q, ck, cvt, nullptr, scale);
 }
 
 // Decoder graph over `T` tokens at positions [n_past, n_past + T). fixed_lk > 0 builds the shape-stable
@@ -1113,27 +1353,71 @@ ggml_tensor* decoder_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph*
     sp.eager_f32_attn = !c->flash;
     sp.eager_view_kv = c->view_kv;
 
+    const bool use_lora = c->active_lora && c->m.has_embedded_lora;
+    const float lscale = use_lora ? c->m.lora_scale : 0.0f;
     ggml_tensor* x = core_sched_prof::section(ggml_get_rows(g, c->m.emb, tid), "dec.0_embed"); // (d, T)
     for (int il = 0; il < hp.dec_layers; il++) {
         const auto& D = c->m.dec[il];
         ggml_tensor* h = rms(g, x, D.attn_norm, hp.dec_eps);
+        core_attn::KvSelfAttnLora sa_lora{};
+        if (use_lora) {
+            sa_lora.q_a = D.lora.q.a;
+            sa_lora.q_b = D.lora.q.b;
+            sa_lora.k_a = D.lora.k.a;
+            sa_lora.k_b = D.lora.k.b;
+            sa_lora.v_a = D.lora.v.a;
+            sa_lora.v_b = D.lora.v.b;
+            sa_lora.o_a = D.lora.o.a;
+            sa_lora.o_b = D.lora.o.b;
+            sa_lora.scale = lscale;
+        }
         x = ggml_add(g, x,
                      core_attn::kv_self_attn(g, gf, h, D.q_w, D.k_w, D.v_w, D.o_w, D.q_norm, D.k_norm, pos, mask,
                                              c->kv_k, c->kv_v, il, n_past, sp, D.qkv_w, fixed_lk,
-                                             fixed_lk > 0 ? pos : nullptr));
+                                             fixed_lk > 0 ? pos : nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             use_lora ? &sa_lora : nullptr));
         x = core_sched_prof::section(x, "dec.1_self_attn");
         h = rms(g, x, D.cross_norm, hp.dec_eps);
-        ggml_tensor* q = rms(g, ggml_reshape_3d(g, ggml_mul_mat(g, D.cq_w, h), hd, H, T), D.cq_norm, hp.dec_eps);
+        ggml_tensor* cq_lin = ggml_mul_mat(g, D.cq_w, h);
+        if (use_lora)
+            cq_lin = add_lora(g, cq_lin, h, D.lora.cq, lscale);
+        ggml_tensor* q = rms(g, ggml_reshape_3d(g, cq_lin, hd, H, T), D.cq_norm, hp.dec_eps);
         q = (c->view_kv && T == 1 && ggml_is_contiguous(q))
                 ? ggml_reshape_3d(g, q, hd, 1, H)               // same layout
                 : ggml_cont(g, ggml_permute(g, q, 0, 2, 1, 3)); // (hd, T, H)
-        x = core_sched_prof::section(ggml_add(g, x, ggml_mul_mat(g, D.co_w, cross_attend(c, g, q, il))),
-                                     "dec.2_cross_attn");
+        ggml_tensor* ca = cross_attend(c, g, q, il);
+        ggml_tensor* co_lin = ggml_mul_mat(g, D.co_w, ca);
+        if (use_lora)
+            co_lin = add_lora(g, co_lin, ca, D.lora.co, lscale);
+        x = core_sched_prof::section(ggml_add(g, x, co_lin), "dec.2_cross_attn");
         h = rms(g, x, D.ffn_norm, hp.dec_eps);
-        x = ggml_add(g, x,
-                     D.gate_up_w
-                         ? mm32(g, D.down_w, ggml_swiglu(g, mm32(g, D.gate_up_w, h)))
-                         : mm32(g, D.down_w, ggml_mul(g, ggml_silu(g, mm32(g, D.gate_w, h)), mm32(g, D.up_w, h))));
+        if (!use_lora) {
+            x = ggml_add(g, x,
+                         D.gate_up_w
+                             ? mm32(g, D.down_w, ggml_swiglu(g, mm32(g, D.gate_up_w, h)))
+                             : mm32(g, D.down_w, ggml_mul(g, ggml_silu(g, mm32(g, D.gate_w, h)), mm32(g, D.up_w, h))));
+        } else {
+            ggml_tensor *fg, *fu;
+            if (D.gate_up_w) {
+                ggml_tensor* gu = mm32(g, D.gate_up_w, h);
+                const int ffn = hp.dec_ffn;
+                const size_t ts = ggml_type_size(gu->type);
+                fg = ggml_view_2d(g, gu, ffn, T, gu->nb[1], 0);
+                fu = ggml_view_2d(g, gu, ffn, T, gu->nb[1], (size_t)ffn * ts);
+                if (T > 1) {
+                    fg = ggml_cont(g, fg);
+                    fu = ggml_cont(g, fu);
+                }
+            } else {
+                fg = mm32(g, D.gate_w, h);
+                fu = mm32(g, D.up_w, h);
+            }
+            fg = add_lora(g, fg, h, D.lora.gate, lscale);
+            fu = add_lora(g, fu, h, D.lora.up, lscale);
+            ggml_tensor* fmid = ggml_mul(g, ggml_silu(g, fg), fu);
+            ggml_tensor* fout = add_lora(g, mm32(g, D.down_w, fmid), fmid, D.lora.down, lscale);
+            x = ggml_add(g, x, fout);
+        }
         x = core_sched_prof::section(x, "dec.3_ffn");
     }
     if (!all_rows)
@@ -1582,10 +1866,13 @@ struct transcription_workspace {
 // n_slots > encs.size() (beams): one cross K/V shared by all slots (mul_mat broadcasts it).
 bool prepare_batch(cohere_v2_context* c, const std::vector<const float*>& encs, const std::vector<int>& T_encs,
                    int n_slots = 0) {
+    if (c->bt.ctx || c->bt.buf)
+        free_batch(c);
     const auto& hp = c->m.hp;
     const int L = hp.dec_layers, H = hp.dec_heads, hd = hp.dec_hd, Bc = (int)encs.size();
     const int B = std::max(n_slots, Bc);
     const int Tmax = *std::max_element(T_encs.begin(), T_encs.end());
+    const bool apply_lora = c->active_lora && c->m.has_embedded_lora && c->m.has_cross_kv_lora;
     auto& bt = c->bt;
     ggml_init_params ip = {(size_t)(2 * L + 2) * ggml_tensor_overhead(), nullptr, true};
     bt.ctx = ggml_init(ip);
@@ -1617,8 +1904,14 @@ bool prepare_batch(cohere_v2_context* c, const std::vector<const float*>& encs, 
         ggml_tensor* mem = ggml_mul_mat(g, c->m.bridge_w, e);
         for (int i = 0; i < L; i++) {
             const auto& D = c->m.dec[i];
-            ggml_tensor* k = rms(g, ggml_reshape_3d(g, ggml_mul_mat(g, D.ck_w, mem), hd, H, T), D.ck_norm, hp.dec_eps);
-            ggml_tensor* v = ggml_reshape_3d(g, ggml_mul_mat(g, D.cv_w, mem), hd, H, T);
+            ggml_tensor* k_lin = ggml_mul_mat(g, D.ck_w, mem);
+            ggml_tensor* v_lin = ggml_mul_mat(g, D.cv_w, mem);
+            if (apply_lora) {
+                k_lin = add_lora(g, k_lin, mem, D.lora.ck, c->m.lora_scale);
+                v_lin = add_lora(g, v_lin, mem, D.lora.cv, c->m.lora_scale);
+            }
+            ggml_tensor* k = rms(g, ggml_reshape_3d(g, k_lin, hd, H, T), D.ck_norm, hp.dec_eps);
+            ggml_tensor* v = ggml_reshape_3d(g, v_lin, hd, H, T);
             ggml_tensor* kd =
                 ggml_view_3d(g, bt.ck[i], hd, T, H, bt.ck[i]->nb[1], bt.ck[i]->nb[2], (size_t)b * bt.ck[i]->nb[3]);
             ggml_tensor* vd =
@@ -1648,6 +1941,8 @@ ggml_tensor* batch_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* g
     const auto& bt = c->bt;
     const int H = hp.dec_heads, hd = hp.dec_hd, d = hp.dec_d, nkv = hp.dec_kv_heads, B = nseq, Lk = n_past + T;
     const float eps = hp.dec_eps, scale = 1.0f / std::sqrt((float)hd);
+    const bool use_lora = c->active_lora && c->m.has_embedded_lora;
+    const float lscale = use_lora ? c->m.lora_scale : 0.0f;
     ggml_tensor* x = ggml_get_rows(g, c->m.emb, tid); // (d, T*B)
     for (int il = 0; il < hp.dec_layers; il++) {
         const auto& D = c->m.dec[il];
@@ -1664,6 +1959,11 @@ ggml_tensor* batch_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* g
             Q = ggml_mul_mat(g, D.q_w, h);
             K = ggml_mul_mat(g, D.k_w, h);
             V = ggml_mul_mat(g, D.v_w, h);
+        }
+        if (use_lora) {
+            Q = add_lora(g, Q, h, D.lora.q, lscale);
+            K = add_lora(g, K, h, D.lora.k, lscale);
+            V = add_lora(g, V, h, D.lora.v, lscale);
         }
         Q = rms(g, ggml_reshape_4d(g, Q, hd, H, T, B), D.q_norm, eps);
         K = rms(g, ggml_reshape_4d(g, K, hd, nkv, T, B), D.k_norm, eps);
@@ -1686,23 +1986,51 @@ ggml_tensor* batch_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* g
         ggml_tensor* Vt = ggml_cont(g, ggml_transpose(g, Vc)); // (Lk, hd, nkv, B)
         ggml_tensor* o = ggml_mul_mat(g, Vt, sc);              // (hd, T, H, B)
         o = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, o, 0, 2, 1, 3)), hd * H, T * B);
-        x = ggml_add(g, x, ggml_mul_mat(g, D.o_w, o));
+        ggml_tensor* o_lin = ggml_mul_mat(g, D.o_w, o);
+        if (use_lora)
+            o_lin = add_lora(g, o_lin, o, D.lora.o, lscale);
+        x = ggml_add(g, x, o_lin);
         // cross-attention
         h = rms(g, x, D.cross_norm, eps);
-        ggml_tensor* q = rms(g, ggml_reshape_4d(g, ggml_mul_mat(g, D.cq_w, h), hd, H, T, B), D.cq_norm, eps);
+        ggml_tensor* cq_lin = ggml_mul_mat(g, D.cq_w, h);
+        if (use_lora)
+            cq_lin = add_lora(g, cq_lin, h, D.lora.cq, lscale);
+        ggml_tensor* q = rms(g, ggml_reshape_4d(g, cq_lin, hd, H, T, B), D.cq_norm, eps);
         q = ggml_cont(g, ggml_permute(g, q, 0, 2, 1, 3)); // (hd, T, H, B)
         ggml_tensor* cs = ggml_mul_mat(g, bt.ck[il], q);  // (Tmax, T, H, B)
         ggml_prec_set_acc(cs, GGML_PREC_F32);
         cs = ggml_soft_max_ext(g, cs, xmask, scale, 0.0f);
         ggml_tensor* co = ggml_mul_mat(g, bt.cvt[il], cs); // (hd, T, H, B)
         co = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, co, 0, 2, 1, 3)), hd * H, T * B);
-        x = ggml_add(g, x, ggml_mul_mat(g, D.co_w, co));
+        ggml_tensor* co_lin = ggml_mul_mat(g, D.co_w, co);
+        if (use_lora)
+            co_lin = add_lora(g, co_lin, co, D.lora.co, lscale);
+        x = ggml_add(g, x, co_lin);
         // FFN
         h = rms(g, x, D.ffn_norm, eps);
-        x = ggml_add(g, x,
-                     D.gate_up_w
-                         ? mm32(g, D.down_w, ggml_swiglu(g, mm32(g, D.gate_up_w, h)))
-                         : mm32(g, D.down_w, ggml_mul(g, ggml_silu(g, mm32(g, D.gate_w, h)), mm32(g, D.up_w, h))));
+        if (!use_lora) {
+            x = ggml_add(g, x,
+                         D.gate_up_w
+                             ? mm32(g, D.down_w, ggml_swiglu(g, mm32(g, D.gate_up_w, h)))
+                             : mm32(g, D.down_w, ggml_mul(g, ggml_silu(g, mm32(g, D.gate_w, h)), mm32(g, D.up_w, h))));
+        } else {
+            ggml_tensor *fg, *fu;
+            if (D.gate_up_w) {
+                ggml_tensor* gu = mm32(g, D.gate_up_w, h);
+                const int ffn = hp.dec_ffn;
+                const size_t ts = ggml_type_size(gu->type);
+                fg = ggml_cont(g, ggml_view_2d(g, gu, ffn, T * B, gu->nb[1], 0));
+                fu = ggml_cont(g, ggml_view_2d(g, gu, ffn, T * B, gu->nb[1], (size_t)ffn * ts));
+            } else {
+                fg = mm32(g, D.gate_w, h);
+                fu = mm32(g, D.up_w, h);
+            }
+            fg = add_lora(g, fg, h, D.lora.gate, lscale);
+            fu = add_lora(g, fu, h, D.lora.up, lscale);
+            ggml_tensor* fmid = ggml_mul(g, ggml_silu(g, fg), fu);
+            ggml_tensor* fout = add_lora(g, mm32(g, D.down_w, fmid), fmid, D.lora.down, lscale);
+            x = ggml_add(g, x, fout);
+        }
     }
     ggml_tensor* x3 = ggml_reshape_3d(g, x, d, T, B);
     x = ggml_cont(g, ggml_view_3d(g, x3, d, 1, B, x3->nb[1], x3->nb[2], (size_t)(T - 1) * x3->nb[1]));
@@ -1864,6 +2192,8 @@ bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector
             }
         }
     } scratch_guard{c, !reuse_cross};
+    const bool want_lora = prompt_has_context(c->m, prompt);
+    scoped_lora_mode lora_guard{c, want_lora};
     const auto& hp = c->m.hp;
     if (c->params.beam_size > 1 && !all_logits && c->batch_beam && !c->flash) {
         // All beams in one graph per step: slots [0, beam_size) of the batch KV, one shared cross K/V.
@@ -1913,8 +2243,16 @@ bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector
         }
         return true;
     }
-    if (!ensure_kv(c) || ((!reuse_cross || !c->cross_buf || c->cross_T != T_enc) && !prepare_cross(c, enc, T_enc)))
+    if (!ensure_kv(c))
         return false;
+    const bool use_lora_cross = c->active_lora && c->m.has_cross_kv_lora;
+    if (use_lora_cross) {
+        if ((!reuse_cross || !c->cross_lora_buf || c->cross_lora_T != T_enc) && !prepare_cross(c, enc, T_enc, true))
+            return false;
+    } else {
+        if ((!reuse_cross || !c->cross_buf || c->cross_T != T_enc) && !prepare_cross(c, enc, T_enc, false))
+            return false;
+    }
     const int ctx_len = (int)c->kv_k->ne[1];
     int limit = std::max(0, std::min(hp.max_length, ctx_len - (int)prompt.size()));
     if (max_new > 0)
@@ -2148,6 +2486,7 @@ bool greedy_batch(cohere_v2_context* c, const std::vector<const float*>& encs, c
                   const std::vector<int32_t>& prompt, int max_new, std::vector<std::vector<int32_t>>& outs,
                   std::vector<std::vector<float>>& lps) {
     decode_scratch scratch_guard{c};
+    scoped_lora_mode lora_guard{c, prompt_has_context(c->m, prompt)};
     const auto& hp = c->m.hp;
     const int B = (int)encs.size(), V = hp.vocab, P = (int)prompt.size();
     if (!prepare_batch(c, encs, T_encs))
@@ -2642,8 +2981,14 @@ bool retry_repetitive_decode(cohere_v2_context* c, const float* enc, int T_enc, 
 bool score_rows_aed_core(cohere_v2_context* c, const std::vector<int32_t>& feed_ids, int n_past, int logit_row_start,
                          const std::vector<int32_t>& targets, bool use_gpu_gather, std::vector<float>& out_row_lps) {
     out_row_lps.clear();
-    if (!c || feed_ids.empty() || !c->cross_buf || !ensure_kv(c))
+    if (!c || feed_ids.empty() || !ensure_kv(c))
         return false;
+    const bool want_lora = c->verified_lora_scorer && c->m.has_embedded_lora;
+    const bool need_lora_cross = want_lora && c->m.has_cross_kv_lora;
+    if (need_lora_cross ? !c->cross_lora_buf : !c->cross_buf)
+        return false;
+    scoped_lora_mode score_guard{c, want_lora};
+    GGML_ASSERT(c->active_lora == want_lora);
     const int T = (int)feed_ids.size();
     const int Lk = n_past + T;
     const int V = c->m.hp.vocab;
@@ -3096,6 +3441,7 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
         c->batch = std::max(1, std::atoi(v));
     c->verified_prefix_reuse = env_or("CRISPASR_COHERE_V2_VERIFIED_PREFIX_REUSE", true);
     c->verified_gpu_gather = env_or("CRISPASR_COHERE_V2_VERIFIED_GPU_GATHER", true);
+    c->verified_lora_scorer = env_or("CRISPASR_COHERE_V2_VERIFIED_LORA_SCORER", true);
     if (const char* vp = std::getenv("CRISPASR_COHERE_V2_VERIFIED_PRESET"); vp && *vp) {
         std::string s(vp);
         for (char& ch : s)
@@ -3129,6 +3475,10 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
         fprintf(stderr, "%s: max chunk %d s, trim=%d\n", kTag, hp.max_clip_s, c->trim);
         if (c->m.n_repacked > 0)
             fprintf(stderr, "%s: %d matmul weights in the CPU repack buffer\n", kTag, c->m.n_repacked);
+        if (c->m.has_embedded_lora)
+            fprintf(stderr, "%s: embedded context-gated LoRA v%u: rank=%u scale=%.4f pairs=%d cross_kv=%d\n", kTag,
+                    c->m.lora_version, c->m.lora_rank, c->m.lora_scale, c->m.n_lora_pairs,
+                    c->m.has_cross_kv_lora ? 1 : 0);
         fprintf(stderr,
                 "%s: options: direct_conv=%d gqa_broadcast=%d batch=%d batch_beam=%d graph_cache=%d flash=%d "
                 "cross_f16=%d\n",
@@ -3458,6 +3808,19 @@ extern "C" bool cohere_v2_is_ortho_variant(const char* canonical, const char* su
     return cohere_v2_spotter_impl::is_orthographic_or_diacritic_variant(canonical ? canonical : "", surface ? surface : "");
 }
 
+// KIITA_GATED_LORA_PATCH_V6
+extern "C" bool cohere_v2_has_embedded_lora(const struct cohere_v2_context* c) {
+    return c && c->m.has_embedded_lora;
+}
+
+extern "C" int cohere_v2_embedded_lora_rank(const struct cohere_v2_context* c) {
+    return (c && c->m.has_embedded_lora) ? (int)c->m.lora_rank : 0;
+}
+
+extern "C" float cohere_v2_embedded_lora_scale(const struct cohere_v2_context* c) {
+    return (c && c->m.has_embedded_lora) ? c->m.lora_scale : 0.0f;
+}
+
 extern "C" void cohere_v2_set_beam_size(struct cohere_v2_context* c, int beam_size) {
     c->params.beam_size = beam_size > 1 ? beam_size : 1;
 }
@@ -3780,14 +4143,25 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
                                     return {};
                                 return detok(c->m, p_ids);
                             };
+                            auto ensure_verifier_cross = [&]() -> bool {
+                                if (c->verified_lora_scorer && c->m.has_embedded_lora && c->m.has_cross_kv_lora &&
+                                    (!c->cross_lora_buf || c->cross_lora_T != st.T_enc)) {
+                                    return prepare_cross(c, st.enc.data(), st.T_enc, true);
+                                }
+                                return true;
+                            };
                             vcb.score_aed = [&](const std::vector<int32_t>& cand_ids, float& sum_lp,
                                                 std::vector<float>& tok_lps) {
+                                if (!ensure_verifier_cross())
+                                    return false;
                                 return score_sequence_aed(c, empty_prompt, cand_ids, sum_lp, tok_lps);
                             };
                             if (c->verified_prefix_reuse) {
                                 vcb.score_aed_suffix = [&](const std::vector<int32_t>& cand_ids, size_t prefix_len,
                                                            const std::vector<float>& base_lps, float& sum_lp,
                                                            std::vector<float>& tok_lps) {
+                                    if (!ensure_verifier_cross())
+                                        return false;
                                     return score_sequence_aed_suffix(c, empty_prompt, cand_ids, prefix_len, base_lps,
                                                                      sum_lp, tok_lps);
                                 };
@@ -3796,7 +4170,8 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct 
                             vcb.greedy_base_lps = &st.lp;
                             vcb.greedy_ended_eos = greedy_ended_eos;
                             vcb.greedy_eos_lp = greedy_eos_lp;
-                            vcb.greedy_kv_valid = (c->params.beam_size <= 1 && c->kstep <= 1 && !c->kpipe &&
+                            vcb.greedy_kv_valid = ((!c->verified_lora_scorer || !c->m.has_embedded_lora) &&
+                                                   c->params.beam_size <= 1 && c->kstep <= 1 && !c->kpipe &&
                                                    c->hotword_trie.empty() && c->frequency_penalty == 0.0f);
                             vcb.encode_ctc = [&](const std::string& txt) {
                                 return spot_use_rec ? encode_aed_ctc_labels_internal(c->m, txt)

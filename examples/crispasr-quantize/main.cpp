@@ -1009,9 +1009,21 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
         // ~lossless (cos ~0.9998) so q8→f32→q4 ≈ f32→q4, and the q8_0 is a
         // fraction of the download. Matters here because several backends
         // (ark-asr 3B, …) have F16 bases too large for the local disks.
+        const bool is_cohere_lora =
+            is_cohere_v2 && sname.rfind("dec.blk.", 0) == 0 && (ends_with(".lora_a") || ends_with(".lora_b"));
+        if (is_cohere_lora && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) {
+            fprintf(stderr, "ERROR: embedded LoRA factor '%s' must be F16 or F32, got %s\n", name,
+                    ggml_type_name(t->type));
+            gguf_free(ctx_out);
+            ggml_free(ctx_scratch);
+            ggml_free(ctx_in_ggml);
+            gguf_free(ctx_in);
+            return 1;
+        }
         const bool src_ok = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || ggml_is_quantized(t->type));
         bool should_quantize =
-            ggml_is_quantized(qtype) && src_ok && ok_dims && is_weight && (sname.find("norm") == std::string::npos) &&
+            ggml_is_quantized(qtype) && src_ok && ok_dims && is_weight && !is_cohere_lora &&
+            (sname.find("norm") == std::string::npos) &&
             (granite_quant_all || sname.find("proj.") != 0) &&
             !(is_mini_bs_roformer && (sname.find("freq_domain_model.mask_model.band_split.") == 0 ||
                                       sname.find("freq_domain_model.mask_model.mask_estimator.") == 0)) &&
@@ -1370,31 +1382,33 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
         // synthesis crashed; Vulkan happened to tolerate it). An ill-tiled row
         // under a quant override is skipped the same way.
         bool override_applied = false;
-        for (size_t r = 0; r < g_type_overrides.size(); r++) {
-            if (!std::regex_search(sname, g_type_overrides[r].first))
-                continue;
-            ggml_type ov = g_type_overrides[r].second;
-            if (ggml_n_dims(t) < 2 && ov != GGML_TYPE_F32) { // raising a norm to F32 is fine
-                override_skips[r]++;
-                break;
-            }
-            if (ggml_is_quantized(ov)) {
-                ggml_type fit = crispasr_row_fit(ov, ncols);
-                if (fit == GGML_TYPE_COUNT) {
+        if (!is_cohere_lora) {
+            for (size_t r = 0; r < g_type_overrides.size(); r++) {
+                if (!std::regex_search(sname, g_type_overrides[r].first))
+                    continue;
+                ggml_type ov = g_type_overrides[r].second;
+                if (ggml_n_dims(t) < 2 && ov != GGML_TYPE_F32) { // raising a norm to F32 is fine
                     override_skips[r]++;
                     break;
                 }
-                if (fit != ov) {
-                    auto& count = override_fallbacks[{ov, fit}];
-                    count.first++;
-                    count.second += ggml_nelements(t);
+                if (ggml_is_quantized(ov)) {
+                    ggml_type fit = crispasr_row_fit(ov, ncols);
+                    if (fit == GGML_TYPE_COUNT) {
+                        override_skips[r]++;
+                        break;
+                    }
+                    if (fit != ov) {
+                        auto& count = override_fallbacks[{ov, fit}];
+                        count.first++;
+                        count.second += ggml_nelements(t);
+                    }
+                    ov = fit;
                 }
-                ov = fit;
+                target_types[i] = ov;
+                override_applied = true;
+                override_hits[r]++;
+                break;
             }
-            target_types[i] = ov;
-            override_applied = true;
-            override_hits[r]++;
-            break;
         }
 
         // Count only fallbacks still selected after precision floors and overrides.
